@@ -1,0 +1,81 @@
+# GEMINI.md — Reglas de Ingeniería y Documentación Automática (Ermine / NEST)
+
+## 1. Identidad y arquitectura del proyecto
+
+**Ermine** (*Shed the OS.*) es un sistema operativo y co-kernel anfibio post-Unix construido sobre el kernel **NEST**.
+
+* **Modo Simbiótico:** corre dentro de Linux (`/dev/kvm`), macOS (`Hypervisor.framework`) y Windows (`WHPX`) usando cápsulas portátiles `.nest`.
+* **Modo Soberano:** arranca en metal desnudo vía Limine (`nest-boot`) en hardware `x86_64` (AMD-V en Dell, Intel VT-x en Toshiba Core i3 y modo legado Ring 3 en Toshiba Celeron).
+* **Lenguajes (arquitectura híbrida estricta):**
+  * **Ensamblador puro (`.S`):** confinado a `crates/nest-boot/src/arch/` (trampolines `vmrun`/`vmlaunch`, ISR/NMI, GDT/IDT) y arenas mínimas de prueba en `crates/molt-arena/`.
+  * **Rust `#![no_std]` (`nightly`, `x86_64-unknown-none`):** toda la lógica de estructuras (`VMCB`/`VMCS`, tablas `NPT`/`EPT`), `nest-core`, `cairn-store`, `nest-host` y `eft-cli`.
+  * **Python (`uv`):** puente MCP (`tools/oriel-mcp`).
+
+### Mapa de nomenclatura obligatoria
+Usa siempre los nombres oficiales en código, commits y documentación:
+* **Ermine:** SO completo y CLI principal.
+* **NEST:** kernel y formato de cápsulas `.nest`.
+* **Molt:** motor del Protocolo Seppuku (abdicación temporal al metal desnudo).
+* **Kaishakunin:** micro-monitor inmutable de hipervisor (menos de 32 KiB).
+* **Cairn:** almacén ortogonal (`cairn-store`) con *shadow paging* y doble superbloque A/B.
+* **`eft`:** gestor de paquetes CLI y transmutador AOT (`.wasm`, `.deb`, `.exe`).
+* **Aerie:** registro comunitario de arenas y recetas.
+* **Husk:** capa de compatibilidad AOT en la frontera (nunca en el núcleo).
+* **Oriel:** canal binario **NKCP** (`COM2`) y puente MCP (`tools/oriel-mcp`).
+* **Vellum:** manifiestos de capacidades (`.vellum`).
+
+---
+
+## 2. Reglas inviolables de ingeniería y entorno
+
+1. **Cero contaminación POSIX en el núcleo:** jamás introduzcas llamadas, rutas o abstracciones estilo Unix (`/etc`, `fork`, permisos UID/GID) dentro de `nest-core`, `nest-boot` o `cairn-store`. Toda compatibilidad heredada vive aislada en `Husk` y `eft`.
+2. **Presupuesto del *Kaishakunin*:** la sección ejecutable del monitor inmutable debe permanecer estrictamente por debajo de **32 KiB**. Verifica el tamaño tras cada cambio con `cargo +nightly size --release -p nest-boot`.
+3. **Respeto a `assets/` (propiedad visual del autor):** nunca modifiques ni sobrescribas archivos en `assets/brand/` o `assets/theme.toml` sin instrucción explícita. Solo consúmelos desde `build.rs` o `include_str!`.
+4. **Seguridad en la Dell:**
+   * Trabaja exclusivamente dentro de `~/dev/ermine-os`.
+   * Nunca ejecutes `sudo`, comandos de particionado (`dd`, `mkfs`, `fdisk`) ni modifiques servicios del sistema anfitrión.
+   * Toda ejecución de QEMU debe llevar límite de tiempo explícito (`timeout 15s make run`) para evitar bloqueos de sesión ante un cuelgue bare-metal.
+   * Usa `gdb -batch` o sesiones `tmux` nombradas (`ermine-build`) al depurar fallos de ensamblador o `VMRUN`.
+
+---
+
+## 3. Protocolo de documentación automática para la Wiki
+
+Cada tarea de programación se considera **incompleta** hasta que su evidencia técnica queda registrada en `docs/`. Sigue estas reglas automáticamente al terminar cualquier cambio significativo (nueva función, corrección de fallo ASM/QEMU, cambio en un formato binario o cierre de fase).
+
+### 3.1. Dos niveles de documentación
+1. **Bitácora diaria de desarrollo (`docs/devlog/YYYY-MM-DD.md`):** registro cronológico y técnico de cada sesión. Si el archivo del día ya existe, agrega una nueva sección `## [HH:MM] <Título breve>` al final sin borrar entradas previas.
+2. **Wiki pública estructurada (`docs/wiki/`):** documentación limpia orientada a colaboradores y lectores de GitHub. Actualízala únicamente cuando se consolide un hito, cambie una estructura binaria (`NKCP`, `.nest`, `.vellum`, `VMCB`) o se cierre una fase de la hoja de ruta.
+
+### 3.2. Plantilla obligatoria para `docs/devlog/YYYY-MM-DD.md`
+
+```markdown
+## [HH:MM] <Fase Título X cambio conciso del —>
+
+* **Crates / archivos modificados:** lista exacta de rutas (`crates/...`).
+* **Objetivo:** qué problema técnico o hito se resolvió en 1–2 frases.
+* **Decisiones de arquitectura:** por qué se eligió esta implementación (registros, alineación, *flags* o *trade-offs*).
+* **Errores encontrados y causa raíz:** (si hubo *Triple Fault*, `#NPF`, fallo de enlace o error de `VMRUN`, explica qué lo causó y cómo se corrigió).
+* **Evidencia verificable:**
+  * Comando ejecutado (`make run`, `cargo size`, `objdump`, `uv run pytest`, etc.).
+  * Bloque literal con la salida real relevante de `COM1`, registros o tamaño ELF (máx. 25 líneas).
+  * Referencia a captura si existe (`docs/demos/<archivo>.cast`).
+* **Siguiente paso concreto:** próxima tarea atómica pendiente.
+```
+
+### 3.3. Reglas de actualización de `docs/wiki/`
+* **Actualización de índice:** cada vez que crees un nuevo artículo en `docs/wiki/NN-nombre.md`, enlázalo en `docs/wiki/_Sidebar.md` y en la sección de documentación del `README.md`.
+* **Contratos binarios sincronizados:** si modificas cualquier `#[repr(C)]` en `nest-core` (como `NkcpHeader`, `NkcpForensicReport`, superbloques de `cairn-store` o `VMCB`), actualiza de inmediato la tabla de offsets correspondiente en la Wiki y verifica que `tools/oriel-mcp/nest_mcp_bridge/protocol.py` siga coincidiendo byte por byte.
+* **Prohibido inventar evidencia:** jamás escribas salidas de QEMU, hashes, ciclos TSC o tamaños ELF simulados como si fueran reales. Si algo no se pudo ejecutar en la Dell, márcalo explícitamente como `[PENDIENTE DE VERIFICACIÓN EN QEMU]`.
+
+---
+
+## 4. Flujo de trabajo por sesión
+
+Al recibir una tarea técnica, ejecuta este ciclo en orden:
+
+1. **Inspeccionar estado:** revisa `git status`, el último archivo en `docs/devlog/` y los archivos relevantes antes de editar.
+2. **Implementar en pasos pequeños:** separa los cambios de ensamblador (`.S`) de la lógica Rust (`.rs`) para aislar fallos rápido.
+3. **Compilar y verificar:** ejecuta `cargo build --release`, inspecciona el binario si se tocó ensamblador (`objdump -d -M intel` / `cargo size`) y valida en QEMU con `timeout 15s make run`.
+4. **Documentar automáticamente:** redacta la entrada en `docs/devlog/YYYY-MM-DD.md` con la evidencia literal obtenida y actualiza `docs/wiki/` si corresponde.
+5. **Preparar revisión para el autor:** muestra un resumen compacto de los archivos modificados, el resultado de las pruebas y el mensaje de commit sugerido (formato Conventional Commits: `feat(boot): ...`, `fix(svm): ...`, `docs(wiki): ...`), dejando la confirmación final del `git commit` al usuario.
