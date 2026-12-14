@@ -1,0 +1,82 @@
+<h1 align="center">ERMINE // NEST</h1>
+
+<p align="center">
+  <strong>Shed the OS.</strong><br />
+  An amphibious post-Unix operating system and co-kernel, built in <code>ASM + Rust no_std</code> for the era of direct silicon and autonomous agents.
+</p>
+
+---
+
+## Manifesto
+
+### 1. The end of the fossil inheritance
+Modern operating systems carry more than fifty years of decisions made for teletypes, slow disks, and humans typing plain text. Every new layer tries to disguise the fragility of the one before it: mutable directory trees, 1970s permissions, ambiguous text pipes, and millions of lines of code standing between your software and the processor.
+
+When an artificial intelligence tries to operate on that terrain, it has to pretend to be a human reading strings in Bash and praying that one error does not corrupt the system.
+
+**Ermine does not patch Unix. It sheds its skin.**
+
+---
+
+### 2. Four architectural principles
+
+#### I. Amphibious nature: from symbiotic to sovereign
+A new system fails if it forces you to abandon the environment where you already work. Ermine is born amphibious:
+* **Symbiotic mode:** runs alongside your current system (Linux `/dev/kvm`, macOS `Hypervisor.framework`, Windows `WHPX`), executing isolated, reproducible portable `.nest` capsules.
+* **Sovereign mode:** boots on bare metal (`x86_64` via **Limine v8**) with hardware virtualization support (**AMD-V / SVM**, **Intel VT-x / VMX**) and controlled degradation to Ring 3 on legacy hardware.
+
+#### II. The Seppuku Protocol (`Molt` + `Kaishakunin`)
+The best operating system is the one that knows how to step aside. When a workload needs 100% of the silicon, **Molt** temporarily abdicates control and hands the machine over to the execution arena.
+
+Beneath it remains a single immutable watcher: the **Kaishakunin**, a hypervisor micro-monitor strictly smaller than **32 KiB**. If an arena enters an infinite loop, tries to violate memory, or suffers a catastrophic fault, the system does not collapse: the *Kaishakunin* cuts execution in microseconds, extracts the forensic register report, and restores the clean state.
+
+#### III. Orthogonal, indestructible state (`Cairn`)
+In **NEST** there are no inherited paths (`/etc`, `/var`), no half-finished states, and no corruption from power outages. **Cairn** stores state orthogonally through *shadow paging* and dual A/B superblocks. Transactions are atomic and reversible by design: rolling back to the last valid state is a structural property of the kernel, not an optional feature of each program.
+
+#### IV. Agent-native (`Oriel` + `NKCP` + `Vellum`)
+AI is not an accessory bolted on top of a terminal; it is a first-class citizen under deterministic control.
+* **Oriel** exposes a direct binary channel (**NKCP**) and an **MCP** bridge to inspect telemetry, run destructive tests, and audit faults without parsing ambiguous text.
+* **Vellum** defines, through `.vellum` manifests, exactly which capabilities each arena or agent receives. No process and no model has implicit permissions.
+
+---
+
+### 3. Silicon discipline: a strict hybrid architecture
+
+Ermine rejects both the dogma of writing everything in assembly and the opacity of hiding the hardware behind heavy layers:
+
+* **Pure assembly (`.S`):** reserved strictly for the processor's physical boundary (`crates/nest-boot/src/arch/` and minimal arenas in `crates/molt-arena/`): `VMRUN`/`VMLAUNCH` trampolines, GDT/IDT tables, ISR/NMI routines, and bare-metal tests auditable instruction by instruction.
+* **Rust `#![no_std]` (`nightly`, `x86_64-unknown-none`):** all kernel logic (`nest-boot`, `nest-core`, `cairn-store`, `nest-host`, `eft-cli`), `VMCB`/`VMCS` structures, nested page tables (`NPT`/`EPT`), and the `NKCP` binary protocol.
+* **Clean boundary (`Husk` + `eft`):** the kernel keeps **zero POSIX contamination**. All compatibility with existing software (`.wasm`, `.deb`, `.exe`) is transmuted *Ahead-Of-Time* (AOT) exclusively at the boundary.
+
+---
+
+### 4. Anatomy of Ermine
+
+| Component | Role in the system |
+|---|---|
+| **Ermine** | Complete operating system, identity, and main CLI |
+| **NEST** | Post-Unix kernel and portable `.nest` capsule format |
+| **Molt** | Seppuku Protocol engine (controlled abdication to bare metal) |
+| **Kaishakunin** | Immutable hypervisor micro-monitor (`< 32 KiB`) |
+| **Cairn** | Orthogonal store (`cairn-store`) with *shadow paging* and dual A/B superblocks |
+| **Oriel** | **NKCP** binary channel and **MCP** bridge (`oriel-mcp`) for AI-assisted operation |
+| **Vellum** | Declarative capability manifests (`.vellum`) |
+| **`eft`** | CLI package manager and AOT transmuter |
+| **Husk** | Isolation and legacy-compatibility layer at the boundary |
+| **Aerie** | Community registry of arenas and recipes |
+
+---
+
+### 5. Steel rules of the project
+
+1. **Inviolable budget:** the *Kaishakunin* executable must always remain below **32 KiB**.
+2. **Zero POSIX in the kernel:** `fork`, Unix paths, and UID/GID models never enter `nest-core`, `nest-boot`, or `cairn-store`.
+3. **Verifiable evidence:** every advance is validated on QEMU/KVM and real hardware with literal outputs, audited ELF sizes (`cargo size`), and a chronological record in [`docs/devlog/`](docs/devlog/).
+4. **Reversibility first:** failing must be cheap, immediate, and harmless.
+
+---
+
+### Documentation and devlog
+
+* [Engineering devlog](docs/devlog/)
+* [Engineering rules manual (`GEMINI.md`)](GEMINI.md)
