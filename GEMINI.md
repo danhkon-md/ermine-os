@@ -24,16 +24,17 @@ Usa siempre los nombres oficiales en código, commits y documentación:
 * **Oriel:** canal binario **NKCP** (`COM2`) y puente MCP (`tools/oriel-mcp`).
 * **Vellum:** manifiestos de capacidades (`.vellum`).
 
-### Estado actual de implementación (Fase 2C)
+### Estado actual de implementación (Fase 3A)
 
 | Componente | Estado | Alcance verificado |
 |---|---|---|
 | `crates/nest-boot` (AMD-V/SVM + NPT) | **Implementado** | Limine v8, GDT/TSS/IST propios, IDT 34 gates (`0..31`+`0x40`+`0xFF`), `HOST_VMCB` preservando `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, NPT 4 niveles, Watchdog APIC calibrado con PIT Canal 2 y drenado `LAPIC IRR`, gate `make size-check < 32 KiB` |
 | `crates/molt-arena` (8 arenas ASM) | **Implementado** | `clean`, `hostile_cli`, `npf_violation`, `infinite_spin`, `hostile_clgi`, `hostile_io`, `hostile_msr`, `hostile_invd` (8/8 verificadas en QEMU/KVM) |
 | `crates/nest-core` (NKCP v1) | **Implementado** | Contrato `#![no_std]` (`NkcpHeader`, `NkcpBootInfo`, `NkcpForensicReport`, CRC-32 IEEE) con pruebas unitarias en host |
+| `crates/cairn-store` (Cairn v1) | **Implementado (Fase 3A)** | Motor ortogonal `#![no_std]` + `#![forbid(unsafe_code)]` con *shadow paging*, doble superbloque A/B, doble barrera `flush()` y suite de *power-loss testing* (integración en dispositivo de bloques bare-metal/host en Fase 3B) |
 | `tools/oriel-mcp` (Oriel offline + MCP) | **Implementado** | Decodificador CLI + servidor `FastMCP("oriel-nkcp")` sobre capturas `COM2` (9 tramas / 688 B), fixture *golden* y suite `pytest` |
 | Intel VT-x (`VMX`/`EPT`) y degradación Ring 3 | **Planificado** | Solo detección CPUID; sin backend VMCS/EPT aún |
-| `crates/cairn-store`, `nest-host`, `eft-cli`, `Husk`, `Vellum`, Oriel *live* | **Planificado (vacío)** | Carpetas reservadas para fases posteriores |
+| `crates/nest-host`, `eft-cli`, `Husk`, `Vellum`, Oriel *live* | **Planificado (vacío)** | Carpetas reservadas para fases posteriores |
 
 ---
 

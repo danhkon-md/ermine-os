@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "cairn-store"
+version = "0.1.0"
+dependencies = [
+ "nest-core",
+]
+
+[[package]]
 name = "nest-boot"
 version = "0.1.0"
 dependencies = [
