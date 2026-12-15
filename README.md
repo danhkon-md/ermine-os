@@ -79,5 +79,6 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 ### Documentation and devlog
 
 * [02. Kaishakunin: AMD-V (SVM) Hypervisor, VMCB & NPT Isolation](docs/wiki/02-kaishakunin-svm-y-npt.md)
+* [03. NKCP v1 Binary Protocol & Oriel Bridge (`COM2` + MCP)](docs/wiki/03-protocolo-nkcp.md)
 * [Engineering devlog](docs/devlog/)
 * [Engineering rules manual (`GEMINI.md`)](GEMINI.md)

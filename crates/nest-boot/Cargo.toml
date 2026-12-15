@@ -8,3 +8,6 @@ publish = false
 name = "nest-boot"
 test = false
 bench = false
+
+[dependencies]
+nest-core = { path = "../nest-core" }

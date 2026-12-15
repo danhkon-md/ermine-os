@@ -15,7 +15,12 @@ use arch::x86_64::nest_halt;
 use arch::x86_64::svm::{
     Kaishakunin, VMEXIT_HLT, VMEXIT_INTR, VMEXIT_INVALID, VMEXIT_NPF, VMEXIT_VMMCALL,
 };
-use serial::Com1;
+use nest_core::{
+    encode_boot_info, encode_forensic_report, NkcpBootInfo, NkcpForensicReport, ARENA_ID_CLEAN,
+    ARENA_ID_HOSTILE_CLI, ARENA_ID_INFINITE_SPIN, ARENA_ID_NPF_VIOLATION, FEAT_LAPIC_WD, FEAT_NPT,
+    FEAT_SVM, FEAT_VMX, VERDICT_FAIL, VERDICT_RESCUED_OK,
+};
+use serial::{Com1, Com2};
 
 const ARENA_CLEAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arena_clean.bin"));
 const ARENA_HOSTILE_CLI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/arena_hostile_cli.bin"));
@@ -27,6 +32,7 @@ const ARENA_INFINITE_SPIN: &[u8] =
 const SPIN_SEED_RAX: u64 = 0x5914_0000;
 
 struct ArenaSpec {
+    id: u32,
     name: &'static str,
     code: &'static [u8],
     expected_exit: u64,
@@ -39,10 +45,11 @@ struct ArenaSpec {
 #[no_mangle]
 pub extern "C" fn nest_main() -> ! {
     let mut com1 = Com1::init();
+    let com2 = Com2::init();
 
     let _ = writeln!(
         com1,
-        "ERMINE // NEST — FASE 2A (KAISHAKUNIN IDT + APIC WATCHDOG)"
+        "ERMINE // NEST — FASE 2B (KAISHAKUNIN + ORIEL NKCP v1)"
     );
     let _ = writeln!(
         com1,
@@ -159,8 +166,32 @@ pub extern "C" fn nest_main() -> ! {
         }
     };
 
+    // Emitir trama 0 (NkcpBootInfo, 48 bytes) por COM2 tras activar IDT + APIC + Kaishakunin
+    let mut features = FEAT_LAPIC_WD;
+    if cpu.has_svm {
+        features |= FEAT_SVM;
+    }
+    if cpu.has_npt {
+        features |= FEAT_NPT;
+    }
+    if cpu.has_vmx {
+        features |= FEAT_VMX;
+    }
+
+    let boot_info = NkcpBootInfo {
+        cpu_vendor: cpu.vendor_bytes(),
+        features,
+        kernel_pa: exec_addr.physical_base,
+        hhdm_offset,
+    };
+    let boot_frame = encode_boot_info(0, &boot_info);
+    com2.write_bytes(&boot_frame);
+    let mut emitted_frames: usize = 1;
+    let mut emitted_bytes: usize = boot_frame.len();
+
     let suite = [
         ArenaSpec {
+            id: ARENA_ID_CLEAN,
             name: "arena_clean",
             code: ARENA_CLEAN,
             expected_exit: VMEXIT_VMMCALL,
@@ -170,6 +201,7 @@ pub extern "C" fn nest_main() -> ! {
             expect_watchdog: false,
         },
         ArenaSpec {
+            id: ARENA_ID_HOSTILE_CLI,
             name: "arena_hostile_cli",
             code: ARENA_HOSTILE_CLI,
             expected_exit: VMEXIT_HLT,
@@ -179,6 +211,7 @@ pub extern "C" fn nest_main() -> ! {
             expect_watchdog: false,
         },
         ArenaSpec {
+            id: ARENA_ID_NPF_VIOLATION,
             name: "arena_npf_violation",
             code: ARENA_NPF_VIOLATION,
             expected_exit: VMEXIT_NPF,
@@ -188,6 +221,7 @@ pub extern "C" fn nest_main() -> ! {
             expect_watchdog: false,
         },
         ArenaSpec {
+            id: ARENA_ID_INFINITE_SPIN,
             name: "arena_infinite_spin",
             code: ARENA_INFINITE_SPIN,
             expected_exit: VMEXIT_INTR,
@@ -199,6 +233,7 @@ pub extern "C" fn nest_main() -> ! {
     ];
 
     let mut all_ok = true;
+    let mut seq: u32 = 1;
     for arena in &suite {
         match monitor.run_arena(arena.code) {
             Ok(rep) => {
@@ -219,6 +254,28 @@ pub extern "C" fn nest_main() -> ! {
                 if !passed {
                     all_ok = false;
                 }
+
+                // Emitir trama NkcpForensicReport (80 bytes) por COM2
+                let nkcp_rep = NkcpForensicReport {
+                    arena_id: arena.id,
+                    verdict: if passed {
+                        VERDICT_RESCUED_OK
+                    } else {
+                        VERDICT_FAIL
+                    },
+                    exit_code: rep.exitcode,
+                    exit_info1: rep.exitinfo1,
+                    exit_info2: rep.exitinfo2,
+                    guest_rip: rep.guest_rip,
+                    guest_rax: rep.guest_rax,
+                    tsc_cycles: rep.cycles,
+                    watchdog_fires: rep.watchdog_fires,
+                };
+                let rep_frame = encode_forensic_report(seq, &nkcp_rep);
+                com2.write_bytes(&rep_frame);
+                emitted_frames += 1;
+                emitted_bytes += rep_frame.len();
+                seq += 1;
 
                 let status = if passed {
                     "RESCUED OK"
@@ -264,10 +321,19 @@ pub extern "C" fn nest_main() -> ! {
         }
     }
 
+    // Esperar TEMT (LSR bit 6) en COM2 antes de detener el núcleo
+    com2.flush();
+
+    let _ = writeln!(
+        com1,
+        "[ORIEL] NKCP v1 emitted {} frames ({} bytes) on COM2",
+        emitted_frames, emitted_bytes
+    );
+
     if all_ok {
-        let _ = writeln!(com1, "[NEST] PHASE 2A OK — WATCHDOG VERIFIED");
+        let _ = writeln!(com1, "[NEST] PHASE 2B OK — ORIEL NKCP VERIFIED");
     } else {
-        let _ = writeln!(com1, "[NEST] PHASE 2A FAILED — CHECK FORENSIC REPORT");
+        let _ = writeln!(com1, "[NEST] PHASE 2B FAILED — CHECK FORENSIC REPORT");
     }
 
     unsafe { nest_halt() }

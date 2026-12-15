@@ -1,9 +1,13 @@
-//! Driver mínimo de puerto serie 16550A en COM1 (`0x3F8`).
+//! Drivers mínimos de puertos serie 16550A: COM1 (`0x3F8`, texto) y COM2 (`0x2F8`, binario crudo NKCP).
 
 use core::arch::asm;
 use core::fmt;
 
-const COM1_PORT: u16 = 0x3F8;
+pub const COM1_PORT: u16 = 0x3F8;
+pub const COM2_PORT: u16 = 0x2F8;
+
+const LSR_THRE: u8 = 1 << 5; // Transmitter Holding Register Empty (0x20)
+const LSR_TEMT: u8 = 1 << 6; // Transmitter Empty (0x40)
 
 #[inline]
 unsafe fn outb(port: u16, val: u8) {
@@ -27,25 +31,32 @@ unsafe fn inb(port: u16) -> u8 {
     val
 }
 
-pub struct Com1;
+pub struct SerialPort {
+    base: u16,
+}
 
-impl Com1 {
-    pub fn init() -> Self {
+impl SerialPort {
+    pub fn init(base: u16) -> Self {
         unsafe {
-            outb(COM1_PORT + 1, 0x00); // Deshabilitar interrupciones
-            outb(COM1_PORT + 3, 0x80); // Habilitar DLAB (divisor baud rate)
-            outb(COM1_PORT + 0, 0x01); // Divisor low = 1 (115200 baudios)
-            outb(COM1_PORT + 1, 0x00); // Divisor high = 0
-            outb(COM1_PORT + 3, 0x03); // 8 bits, sin paridad, 1 bit de parada (8N1)
-            outb(COM1_PORT + 2, 0xC7); // Habilitar FIFO, limpiar colas, umbral 14 bytes
-            outb(COM1_PORT + 4, 0x0B); // OUT2 + RTS + DSR
+            outb(base + 1, 0x00); // Deshabilitar interrupciones
+            outb(base + 3, 0x80); // Habilitar DLAB (divisor baud rate)
+            outb(base + 0, 0x01); // Divisor low = 1 (115200 baudios)
+            outb(base + 1, 0x00); // Divisor high = 0
+            outb(base + 3, 0x03); // 8 bits, sin paridad, 1 bit de parada (8N1)
+            outb(base + 2, 0xC7); // Habilitar FIFO, limpiar colas, umbral 14 bytes
+            outb(base + 4, 0x0B); // OUT2 + RTS + DSR
         }
-        Self
+        Self { base }
     }
 
     #[inline]
     fn is_transmit_empty(&self) -> bool {
-        unsafe { (inb(COM1_PORT + 5) & 0x20) != 0 }
+        unsafe { (inb(self.base + 5) & LSR_THRE) != 0 }
+    }
+
+    #[inline]
+    fn is_transmitter_idle(&self) -> bool {
+        unsafe { (inb(self.base + 5) & LSR_TEMT) != 0 }
     }
 
     pub fn write_byte(&self, byte: u8) {
@@ -53,8 +64,35 @@ impl Com1 {
             core::hint::spin_loop();
         }
         unsafe {
-            outb(COM1_PORT, byte);
+            outb(self.base, byte);
         }
+    }
+
+    /// Transmite bytes crudos sin traducción `\n` -> `\r\n` (canal binario NKCP).
+    pub fn write_bytes(&self, data: &[u8]) {
+        for &byte in data {
+            self.write_byte(byte);
+        }
+    }
+
+    /// Espera al bit 6 (`TEMT`) del LSR (`base + 5`) para asegurar vaciado total del transmisor.
+    pub fn flush(&self) {
+        while !self.is_transmitter_idle() {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+pub struct Com1(SerialPort);
+
+impl Com1 {
+    pub fn init() -> Self {
+        Self(SerialPort::init(COM1_PORT))
+    }
+
+    #[inline]
+    pub fn write_byte(&self, byte: u8) {
+        self.0.write_byte(byte);
     }
 }
 
@@ -67,5 +105,23 @@ impl fmt::Write for Com1 {
             self.write_byte(byte);
         }
         Ok(())
+    }
+}
+
+pub struct Com2(SerialPort);
+
+impl Com2 {
+    pub fn init() -> Self {
+        Self(SerialPort::init(COM2_PORT))
+    }
+
+    #[inline]
+    pub fn write_bytes(&self, data: &[u8]) {
+        self.0.write_bytes(data);
+    }
+
+    #[inline]
+    pub fn flush(&self) {
+        self.0.flush();
     }
 }

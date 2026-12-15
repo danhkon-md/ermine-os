@@ -54,6 +54,10 @@ impl CpuInfo {
         }
     }
 
+    pub fn vendor_bytes(&self) -> [u8; 12] {
+        self.vendor
+    }
+
     pub fn vendor_str(&self) -> &str {
         core::str::from_utf8(&self.vendor).unwrap_or("<invalid>")
     }

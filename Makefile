@@ -1,6 +1,7 @@
 KERNEL_BIN := target/x86_64-unknown-none/release/nest-boot
 ISO_ROOT   := target/iso_root
 ISO_OUT    := nest.iso
+COM2_OUT   := target/oriel-com2.bin
 LIMINE_DIR := ./limine
 
 .PHONY: build iso run size clean
@@ -25,8 +26,10 @@ iso: build
 	$(LIMINE_DIR)/limine bios-install $(ISO_OUT)
 
 run: iso
+	rm -f $(COM2_OUT)
 	qemu-system-x86_64 -M q35 -m 256M -enable-kvm -cpu host \
-		-cdrom $(ISO_OUT) -serial stdio -display none -no-reboot
+		-cdrom $(ISO_OUT) -serial stdio -serial file:$(COM2_OUT) \
+		-display none -no-reboot
 
 size: build
 	cargo +nightly size --release -p nest-boot

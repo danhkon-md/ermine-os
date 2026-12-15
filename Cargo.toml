@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/nest-core",
     "crates/nest-boot",
 ]
 

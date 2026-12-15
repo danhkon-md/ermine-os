@@ -119,13 +119,22 @@ En AMD64 APM Vol. 2, `EXITCODE = 0x6E` corresponde a `VMEXIT_RDTSC`; AMD-V no po
 
 ---
 
-## 5. Resultados verificados en QEMU/KVM (`2026-12-14`, Fase 2A)
+## 5. Resultados verificados en QEMU/KVM (`2026-12-14`, Fases 2A–2B)
 
 | Arena (`crates/molt-arena/`) | Comportamiento probado | `EXITCODE` | `INFO1` | `INFO2` | `RIP` | `RAX` | `CYCLES` | `WD_FIRES` | Estado |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `arena_clean.S` | `mov eax, 0x1337; vmmcall` | `0x081` (`VMMCALL`) | `0x0` | `0x0` | `0x1005` | `0x1337` | `1090120` | `0` | `RESCUED OK` |
-| `arena_hostile_cli.S` | `cli; hlt; jmp $` | `0x078` (`HLT`) | `0x0` | `0x0` | `0x1006` | `0xbad0c110` | `16200` | `0` | `RESCUED OK` |
-| `arena_npf_violation.S` | `mov dword [0x00200000], eax` | `0x400` (`#NPF`) | `0x100000006` | `0x200000` | `0x1005` | `0xdead0001` | `16180` | `0` | `RESCUED OK` |
-| `arena_infinite_spin.S` | `cli; inc eax; jmp .spin` | `0x060` (`INTR`) | `0x0` | `0x0` | `0x1007` | `0x67552776` | `133985100` | `1` | `RESCUED OK` |
+| `arena_clean.S` | `mov eax, 0x1337; vmmcall` | `0x081` (`VMMCALL`) | `0x0` | `0x0` | `0x1005` | `0x1337` | `1041400` | `0` | `RESCUED OK` |
+| `arena_hostile_cli.S` | `cli; hlt; jmp $` | `0x078` (`HLT`) | `0x0` | `0x0` | `0x1006` | `0xbad0c110` | `13980` | `0` | `RESCUED OK` |
+| `arena_npf_violation.S` | `mov dword [0x00200000], eax` | `0x400` (`#NPF`) | `0x100000006` | `0x200000` | `0x1005` | `0xdead0001` | `16960` | `0` | `RESCUED OK` |
+| `arena_infinite_spin.S` | `cli; inc eax; jmp .spin` | `0x060` (`INTR`) | `0x0` | `0x0` | `0x1007` | `0x675bae94` | `133985300` | `1` | `RESCUED OK` |
 
-- **Tamaño del binario ejecutable (`cargo +nightly size --release -p nest-boot`):** `.text = 10 383 B` (`~10.14 KiB`), `.text + .rodata = 12 911 B` (`~12.61 KiB`), estrictamente por debajo del presupuesto de **32 KiB** del *Kaishakunin*.
+- **Tamaño del binario ejecutable (`cargo +nightly size --release -p nest-boot`, Fase 2B):** `.text = 11 311 B` (`~11.05 KiB`), `.text + .rodata = 13 895 B` (`~13.57 KiB`), estrictamente por debajo del presupuesto de **32 KiB** del *Kaishakunin*.
+
+---
+
+## Deuda técnica pre-bare-metal
+
+Hallazgos de auditoría de Fase 2A pendientes de cierre antes de arrancar en silicio físico fuera de QEMU/KVM:
+
+1. **Cierre de ventana de carrera del Watchdog (`LAPIC IRR / CURR_CNT`):** inspeccionar los registros `IRR` (`0x200..0x270`) y `TIMER_CURR_CNT` (`0x390`) del Local APIC justo antes de entrar a `vmrun` (y al desarmar tras una salida no-`0x060`) para detectar y drenar cualquier vector `0x40` que hubiera vencido en la ventana entre `arm_watchdog` y `vmrun` o en el borde de `disarm_watchdog`.
+2. **Calibración real del Local APIC Timer contra PIT Canal 2:** reemplazar el valor fijo `DEFAULT_WATCHDOG_TICKS = 0x0040_0000` (calibrado empíricamente para el reloj APIC de 1 GHz de KVM) por una calibración en arranque usando el temporizador hardware PIT Canal 2 (`0x42`/`0x43`/`0x61`) para garantizar presupuestos deterministas en milisegundos reales sobre cualquier placa madre AMD/Intel.
