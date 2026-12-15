@@ -7,7 +7,7 @@ use core::ptr;
 pub struct LimineSlot<T>(UnsafeCell<T>);
 
 // SAFETY: Limine escribe las respuestas antes de transferir el control a `_start`;
-// el kernel en Fase 0 ejecuta en un solo núcleo con interrupciones deshabilitadas.
+// el kernel ejecuta en un solo núcleo con interrupciones deshabilitadas.
 unsafe impl<T> Sync for LimineSlot<T> {}
 
 impl<T> LimineSlot<T> {
@@ -42,6 +42,11 @@ static LIMINE_BASE_REVISION: LimineSlot<[u64; 3]> = LimineSlot::new([
 #[link_section = ".limine_requests"]
 static FRAMEBUFFER_REQUEST: LimineSlot<FramebufferRequest> =
     LimineSlot::new(FramebufferRequest::new());
+
+#[used]
+#[link_section = ".limine_requests"]
+static EXECUTABLE_ADDRESS_REQUEST: LimineSlot<ExecutableAddressRequest> =
+    LimineSlot::new(ExecutableAddressRequest::new());
 
 #[used]
 #[link_section = ".limine_requests_end"]
@@ -100,6 +105,51 @@ pub struct Framebuffer {
     pub modes: *const u8,
 }
 
+#[repr(C)]
+pub struct ExecutableAddressRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: *const ExecutableAddressResponse,
+}
+
+impl ExecutableAddressRequest {
+    const fn new() -> Self {
+        Self {
+            id: [
+                0xc7b1_dd30_df4c_8b88,
+                0x0a82_e883_a194_f07b,
+                0x71ba_7686_3cc5_5f63,
+                0xb264_4a48_c516_a487,
+            ],
+            revision: 0,
+            response: ptr::null(),
+        }
+    }
+}
+
+#[repr(C)]
+pub struct ExecutableAddressResponse {
+    pub revision: u64,
+    pub physical_base: u64,
+    pub virtual_base: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct ExecutableAddress {
+    pub physical_base: u64,
+    pub virtual_base: u64,
+}
+
+impl ExecutableAddress {
+    /// Convierte una dirección virtual estática dentro de la imagen ELF del kernel a su dirección física real.
+    #[inline]
+    pub fn virt_to_phys(&self, vaddr: u64) -> Option<u64> {
+        vaddr
+            .checked_sub(self.virtual_base)
+            .and_then(|offset| self.physical_base.checked_add(offset))
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct FramebufferInfo {
     pub count: u64,
@@ -113,6 +163,21 @@ pub fn base_revision_supported() -> bool {
     // SAFETY: lectura volátil de la palabra parcheada por Limine antes de `_start`.
     let rev = unsafe { ptr::read_volatile(LIMINE_BASE_REVISION.as_ptr()) };
     rev[2] == 0
+}
+
+pub fn executable_address() -> Option<ExecutableAddress> {
+    // SAFETY: lectura volátil del puntero de respuesta parcheado por Limine.
+    let req = unsafe { ptr::read_volatile(EXECUTABLE_ADDRESS_REQUEST.as_ptr()) };
+    if req.response.is_null() {
+        return None;
+    }
+
+    // SAFETY: Limine garantiza que `response` apunta a una estructura válida cuando no es nulo.
+    let resp = unsafe { &*req.response };
+    Some(ExecutableAddress {
+        physical_base: resp.physical_base,
+        virtual_base: resp.virtual_base,
+    })
 }
 
 pub fn framebuffer_info() -> Option<FramebufferInfo> {
