@@ -32,12 +32,15 @@ svm_run_guest:
     xor r14, r14
     xor r15, r15
 
-    /* Entrada/salida bare-metal al huésped AMD-V */
+    /* Proteger el host con GIF=0 mientras H_IF=1 habilita #VMEXIT(0x060)
+       bajo V_INTR_MASKING=1 durante la ejecución del huésped. */
     clgi
+    sti
     vmload rax
     vmrun rax
     mov rax, [rsp]
     vmsave rax
+    cli
     stgi
 
     /* Restaurar pila y registros callee-saved del host */

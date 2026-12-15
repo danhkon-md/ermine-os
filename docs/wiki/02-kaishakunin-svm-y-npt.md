@@ -1,21 +1,28 @@
-# 02. Kaishakunin: Hipervisor AMD-V (SVM), VMCB y Aislamiento NPT
+# 02. Kaishakunin: Hipervisor AMD-V (SVM), VMCB, NPT y Watchdog APIC
 
-Este documento detalla el diseño y los contratos binarios del micro-monitor **Kaishakunin** implementado en Fase 1 (`crates/nest-boot/src/arch/x86_64/svm.rs` y `svm_trampoline.S`) para ejecutar arenas del **Protocolo Seppuku** sobre silicio AMD-V (`x86_64-unknown-none`).
+Este documento detalla el diseño y los contratos binarios del micro-monitor **Kaishakunin** (`crates/nest-boot/src/arch/x86_64/svm.rs`, `svm_trampoline.S`, `apic.rs`, `idt.rs` e `idt_stubs.S`) para ejecutar arenas del **Protocolo Seppuku** sobre silicio AMD-V (`x86_64-unknown-none`) con aislamiento de memoria NPT y preempción hermética por hardware.
 
 ---
 
-## 1. Secuencia de inicialización AMD-V (SVM)
+## 1. Secuencia de inicialización (SVM + IDT + Local APIC)
 
 1. **Verificación CPUID:**
    - `CPUID 0x8000_0001` (`ECX` bit 2): soporte de **SVM**.
    - `CPUID 0x8000_000A` (`EDX` bit 0): soporte de **NPT** (*Nested Page Tables*), revisión SVM y `NASID` máximo.
-2. **Validación de firmware (`MSR VM_CR = 0xC001_0114`):**
-   - Verifica que el bit `SVMDIS` (bit 4) esté en `0`.
-3. **Activación de SVM y área de estado del host:**
-   - Habilita `EFER.SVME` (bit 12 de `MSR IA32_EFER = 0xC000_0080`).
-   - Escribe la dirección física real del buffer estático `HSAVE_AREA` (4 KiB alineado) en `MSR VM_HSAVE_PA = 0xC001_0117`.
-4. **Traducción virtual → física:**
-   - Obtenida a través de `LIMINE_EXECUTABLE_ADDRESS_REQUEST` (`physical_base`, `virtual_base`), convirtiendo cada estructura estática en `.bss` mediante `(vaddr - virtual_base) + physical_base`.
+2. **Enmascaramiento PIC 8259 e IDT mínima (`idt.rs` + `idt_stubs.S`):**
+   - Antes de abrir cualquier ventana de interrupciones se enmascaran por completo ambos PICs legados (`out 0x21, 0xFF`, `out 0xA1, 0xFF`).
+   - Se lee dinámicamente el selector `CS` provisto por Limine v8 (`0x0028`) y se carga una IDT de 256 entradas (`4096` bytes en `.bss`):
+     - Vectores `8` (`#DF`), `13` (`#GP`) y `14` (`#PF`): stubs ensamblador que imprimen vector, código de error, `RIP` (y `CR2` en `#PF`) por `COM1` y llaman a `nest_halt`.
+     - Vector `0x40` (`isr_apic_timer`): preserva los 9 registros volátiles alineando `RSP` a 16 bytes, incrementa `WATCHDOG_FIRES` (`AtomicU64`), escribe `0` en `LAPIC EOI` (`0x0B0`) y retorna con `iretq`.
+     - Vector `0xFF` (`isr_spurious`): retorno silencioso `iretq` sin escribir `EOI`.
+3. **Mapeo MMIO seguro del Local APIC (`apic.rs`):**
+   - Lee `MSR IA32_APIC_BASE` (`0x1B`), asegura el bit 11 (`APIC Global Enable`) y obtiene la dirección física real (`& 0x000F_FFFF_FFFF_F000`, `0xFEE0_0000`).
+   - Camina las tablas de páginas activas del host desde `CR3` usando el offset de `HhdmRequest` (`0xffff800000000000`).
+   - Si Limine mapeó la región con páginas enormes de 1 GiB (`PDPT.PS = 1`) o 2 MiB (`PD.PS = 1`), las divide poblando todas las 512 entradas hermanas con sus flags originales (`APIC_PD`, `APIC_PT` en `.bss`) para no dejar huecos en HHDM, y aplica `Present | Writable | PWT | PCD` (uncacheable) **únicamente** a la entrada final de 4 KiB del LAPIC, invalidando TLB con recarga de `CR3` / `invlpg`.
+   - Habilita el Local APIC (`TPR = 0`, `SVR = 0x1FF`, `TIMER_DCR = 0x03` divisor 16, `LVT_TIMER` enmascarado inicialmente).
+4. **Activación AMD-V (SVM) y traducción física:**
+   - Revisa `MSR VM_CR` (`0xC001_0114`, bit `SVMDIS = 0`), habilita `EFER.SVME` (bit 12 de `MSR 0xC000_0080`) y escribe la dirección física de `HSAVE_AREA` (4 KiB) en `MSR VM_HSAVE_PA` (`0xC001_0117`).
+   - La traducción virtual → física de todos los buffers estáticos de `.bss` usa `LIMINE_EXECUTABLE_ADDRESS_REQUEST` (`(vaddr - virtual_base) + physical_base`).
 
 ---
 
@@ -25,20 +32,20 @@ Todos los offsets están verificados en tiempo de compilación mediante asercion
 
 ### 2.1. Control Area (`0x000..0x3FF`, 1024 bytes)
 
-| Offset VMCB | Tamaño | Campo Rust | Propósito en Kaishakunin (Fase 1) |
+| Offset VMCB | Tamaño | Campo Rust | Propósito en Kaishakunin (Fases 1–2A) |
 |---:|---:|---|---|
 | `0x000` | 4 B | `intercept_cr` | Intercepción de lecturas/escrituras de registros `CR` (`0`) |
 | `0x004` | 4 B | `intercept_dr` | Intercepción de registros de depuración `DR` (`0`) |
 | `0x008` | 4 B | `intercept_exceptions` | Bitmap de vectores de excepción `0..31` (`0`) |
-| `0x00C` | 4 B | `intercept_misc1` | Bit 24 (`HLT` → `0x78`), Bit 31 (`SHUTDOWN` → `0x7F`) |
-| `0x010` | 4 B | `intercept_misc2` | Bit 0 (`VMRUN`, **obligatorio = 1**), Bit 1 (`VMMCALL` → `0x81`) |
+| `0x00C` | 4 B | `intercept_misc1` | Bit 0 (`INTR` → `0x060`), Bit 24 (`HLT` → `0x078`), Bit 31 (`SHUTDOWN` → `0x07F`) |
+| `0x010` | 4 B | `intercept_misc2` | Bit 0 (`VMRUN`, **obligatorio = 1**), Bit 1 (`VMMCALL` → `0x081`) |
 | `0x014` | 4 B | `intercept_misc3` | Intercepciones extendidas (`0`) |
 | `0x040` | 8 B | `iopm_base_pa` | Dirección física del mapa I/O (`0`, no habilitado) |
 | `0x048` | 8 B | `msrpm_base_pa` | Dirección física del mapa MSR (`0`, no habilitado) |
 | `0x050` | 8 B | `tsc_offset` | Desplazamiento de TSC para el huésped (`0`) |
 | `0x058` | 4 B | `guest_asid` | Identificador de espacio de direcciones (`1`, **nunca 0**) |
 | `0x05C` | 1 B | `tlb_control` | `0x01` (invalidar TLB al ejecutar `VMRUN`) |
-| `0x060` | 8 B | `int_ctl` | Control de interrupciones virtuales (`0`) |
+| `0x060` | 8 B | `int_ctl` | Bit 24 (`V_INTR_MASKING = 1`): `cli` del huésped solo enmascara `V_IF` |
 | `0x070` | 8 B | `exitcode` | Código de salida escrito por la CPU tras `#VMEXIT` |
 | `0x078` | 8 B | `exitinfo1` | Información adicional 1 (flags de error en `#NPF`) |
 | `0x080` | 8 B | `exitinfo2` | Información adicional 2 (GPA culpable en `#NPF`) |
@@ -96,19 +103,29 @@ Cualquier otra GPA (ej. 0x0020_0000 o la memoria del Kaishakunin)
 
 ---
 
-## 4. Trampolín ensamblador y verificación de arenas (`crates/molt-arena/`)
+## 4. Preempción Watchdog (`V_INTR_MASKING` + `EXITCODE 0x060`) y Trampolín
 
-El salto bare-metal reside en `crates/nest-boot/src/arch/x86_64/svm_trampoline.S` (`svm_run_guest`, 87 bytes): guarda registros callee-saved del host (`rbx`, `rbp`, `r12`–`r15`), limpia los GPRs antes de entrar al huésped, ejecuta `clgi → vmload → vmrun → vmsave → stgi` y devuelve el control a Rust.
+En AMD-V, el trampolín `svm_run_guest` (`crates/nest-boot/src/arch/x86_64/svm_trampoline.S`, 89 bytes en `0xffffffff80001014`) garantiza preempción física aunque la arena ejecute `cli`:
+
+1. `clgi`: deshabilita globalmente la entrega de interrupciones en el host (`GIF = 0`).
+2. `sti`: establece `H_IF = 1` en el `RFLAGS` del host sin riesgo de disparo prematuro gracias a `GIF = 0`.
+3. `vmload` → `vmrun`: el hardware activa `GIF = 1` al entrar al huésped. Con `V_INTR_MASKING = 1` (`VMCB 0x060` bit 24), `cli` dentro de la arena solo limpia `V_IF`, dejando `H_IF = 1` intacto.
+4. Al vencer el Local APIC Timer (*one-shot*, divisor 16, `0x0040_0000` ticks ≈ 67 ms bajo KVM), la IRQ física `0x40` dispara `#VMEXIT` inmediato con **`EXITCODE = 0x060` (`VMEXIT_INTR`)** y `GIF = 0`.
+5. `vmsave` → `cli` → `stgi`: guarda el estado forense del huésped, limpia `H_IF = 0` y restaura `GIF = 1`.
+6. En Rust (`svm.rs`): mide ciclos con `lfence; rdtsc`, desarma inmediatamente el APIC Timer (`TIMER_INIT_CNT = 0` y máscara en `LVT_TIMER`) y, si `EXIT == 0x060`, abre la ventana `sti; nop; nop; cli` para drenar el vector `0x40` pendiente hacia `isr_apic_timer` (incrementa `WATCHDOG_FIRES` y emite `EOI`).
 
 ### Nota de hardware sobre `CLI` en AMD-V
-En AMD64 APM Vol. 2, `EXITCODE = 0x6E` corresponde a `VMEXIT_RDTSC`; AMD-V no posee una intercepción directa `VMEXIT_CLI`. Cuando un huésped hostil ejecuta `cli; hlt; jmp $`, `cli` modifica únicamente su `RFLAGS.IF` virtualizado y `hlt` dispara inmediatamente `VMEXIT_HLT = 0x78`.
+En AMD64 APM Vol. 2, `EXITCODE = 0x6E` corresponde a `VMEXIT_RDTSC`; AMD-V no posee una intercepción directa `VMEXIT_CLI`. Un huésped que ejecuta `cli; hlt; jmp $` es interceptado por `HLT` (`0x078`), y un bucle infinito puro `cli; inc eax; jmp .spin` es cortado por el Watchdog del Local APIC (`0x060`).
 
-### Resultados verificados en QEMU/KVM (`2026-12-14`)
+---
 
-| Arena (`crates/molt-arena/`) | Comportamiento probado | `EXITCODE` | `EXITINFO1` | `EXITINFO2` | `RIP` | `RAX` | Estado |
-|---|---|---:|---:|---:|---:|---:|---|
-| `arena_clean.S` | `mov eax, 0x1337; vmmcall` | `0x081` (`VMMCALL`) | `0x0` | `0x0` | `0x1005` | `0x1337` | `RESCUED OK` |
-| `arena_hostile_cli.S` | `cli; hlt; jmp $` | `0x078` (`HLT`) | `0x0` | `0x0` | `0x1006` | `0xbad0c110` | `RESCUED OK` |
-| `arena_npf_violation.S` | `mov dword [0x00200000], eax` | `0x400` (`#NPF`) | `0x100000006` | `0x200000` | `0x1005` | `0xdead0001` | `RESCUED OK` |
+## 5. Resultados verificados en QEMU/KVM (`2026-12-14`, Fase 2A)
 
-- **Tamaño del binario ejecutable (`cargo +nightly size --release -p nest-boot`):** `.text = 7 327 B` (`~7.16 KiB`), `.text + .rodata = 9 079 B` (`~8.87 KiB`), estrictamente por debajo del presupuesto de **32 KiB** del *Kaishakunin*.
+| Arena (`crates/molt-arena/`) | Comportamiento probado | `EXITCODE` | `INFO1` | `INFO2` | `RIP` | `RAX` | `CYCLES` | `WD_FIRES` | Estado |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `arena_clean.S` | `mov eax, 0x1337; vmmcall` | `0x081` (`VMMCALL`) | `0x0` | `0x0` | `0x1005` | `0x1337` | `1090120` | `0` | `RESCUED OK` |
+| `arena_hostile_cli.S` | `cli; hlt; jmp $` | `0x078` (`HLT`) | `0x0` | `0x0` | `0x1006` | `0xbad0c110` | `16200` | `0` | `RESCUED OK` |
+| `arena_npf_violation.S` | `mov dword [0x00200000], eax` | `0x400` (`#NPF`) | `0x100000006` | `0x200000` | `0x1005` | `0xdead0001` | `16180` | `0` | `RESCUED OK` |
+| `arena_infinite_spin.S` | `cli; inc eax; jmp .spin` | `0x060` (`INTR`) | `0x0` | `0x0` | `0x1007` | `0x67552776` | `133985100` | `1` | `RESCUED OK` |
+
+- **Tamaño del binario ejecutable (`cargo +nightly size --release -p nest-boot`):** `.text = 10 383 B` (`~10.14 KiB`), `.text + .rodata = 12 911 B` (`~12.61 KiB`), estrictamente por debajo del presupuesto de **32 KiB** del *Kaishakunin*.

@@ -5,7 +5,9 @@ use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
 use core::ptr;
 
+use super::apic;
 use super::cpuid::CpuInfo;
+use super::idt;
 use super::svm_run_guest;
 use crate::limine::ExecutableAddress;
 
@@ -18,12 +20,17 @@ const EFER_SVME: u64 = 1 << 12;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 
 // Intercepts del VMCB (Control Area)
+const INTERCEPT_INTR: u32 = 1 << 0;
 const INTERCEPT_HLT: u32 = 1 << 24;
 const INTERCEPT_SHUTDOWN: u32 = 1 << 31;
 const INTERCEPT_VMRUN: u32 = 1 << 0;
 const INTERCEPT_VMMCALL: u32 = 1 << 1;
 
+// Control de interrupciones virtuales en VMCB offset 0x060
+const INT_CTL_V_INTR_MASKING: u64 = 1 << 24;
+
 // Códigos VMEXIT oficiales (AMD64 APM Vol. 2, Apéndice C)
+pub const VMEXIT_INTR: u64 = 0x060;
 pub const VMEXIT_HLT: u64 = 0x078;
 pub const VMEXIT_VMMCALL: u64 = 0x081;
 pub const VMEXIT_NPF: u64 = 0x400;
@@ -282,6 +289,7 @@ const _: () = {
     assert!(offset_of!(VmcbControlArea, intercept_misc2) == 0x010);
     assert!(offset_of!(VmcbControlArea, guest_asid) == 0x058);
     assert!(offset_of!(VmcbControlArea, tlb_control) == 0x05C);
+    assert!(offset_of!(VmcbControlArea, int_ctl) == 0x060);
     assert!(offset_of!(VmcbControlArea, exitcode) == 0x070);
     assert!(offset_of!(VmcbControlArea, exitinfo1) == 0x078);
     assert!(offset_of!(VmcbControlArea, exitinfo2) == 0x080);
@@ -352,6 +360,8 @@ pub struct ForensicReport {
     pub exitinfo2: u64,
     pub guest_rip: u64,
     pub guest_rax: u64,
+    pub cycles: u64,
+    pub watchdog_fires: u64,
 }
 
 pub struct Kaishakunin {
@@ -386,6 +396,20 @@ unsafe fn wrmsr(msr: u32, val: u64) {
         in("edx") hi,
         options(nomem, nostack, preserves_flags),
     );
+}
+
+#[inline]
+unsafe fn rdtsc_serialized() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    asm!(
+        "lfence",
+        "rdtsc",
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack, preserves_flags),
+    );
+    ((hi as u64) << 32) | (lo as u64)
 }
 
 impl Kaishakunin {
@@ -460,14 +484,15 @@ impl Kaishakunin {
         })
     }
 
-    /// Resetea la página de la arena y el VMCB, ejecuta el huésped vía `VMRUN` y retorna el reporte forense.
+    /// Resetea la página de la arena y el VMCB, arma el Watchdog LAPIC, mide ciclos RDTSC,
+    /// ejecuta el huésped vía `VMRUN` y retorna el reporte forense completo.
     pub fn run_arena(&self, code: &[u8]) -> Result<ForensicReport, SvmError> {
         if code.len() > 2048 {
             return Err(SvmError::ArenaTooLarge);
         }
 
         unsafe {
-            // Limpiar página de arena y copiar el binario plano de la arena en GPA 0x1000
+            // Limpiar página de arena y copiar el binario plano en GPA 0x1000
             let arena_ptr = ARENA_PAGE.as_mut_ptr();
             ptr::write_bytes(arena_ptr, 0, 1);
             ptr::copy_nonoverlapping(code.as_ptr(), (*arena_ptr).bytes.as_mut_ptr(), code.len());
@@ -476,11 +501,12 @@ impl Kaishakunin {
             let vmcb = &mut *VMCB_AREA.as_mut_ptr();
             ptr::write_bytes(vmcb as *mut Vmcb, 0, 1);
 
-            // Control Area: intercepciones obligatorias + NPT + ASID >= 1 + flush TLB
-            vmcb.control.intercept_misc1 = INTERCEPT_HLT | INTERCEPT_SHUTDOWN;
+            // Control Area: intercepciones obligatorias + INTR + V_INTR_MASKING + NPT + ASID >= 1
+            vmcb.control.intercept_misc1 = INTERCEPT_INTR | INTERCEPT_HLT | INTERCEPT_SHUTDOWN;
             vmcb.control.intercept_misc2 = INTERCEPT_VMRUN | INTERCEPT_VMMCALL;
             vmcb.control.guest_asid = 1;
             vmcb.control.tlb_control = 1;
+            vmcb.control.int_ctl = INT_CTL_V_INTR_MASKING;
             vmcb.control.np_enable = 1;
             vmcb.control.n_cr3 = self.npt_cr3_phys;
 
@@ -495,7 +521,7 @@ impl Kaishakunin {
             vmcb.save.gs = data_seg;
 
             vmcb.save.cpl = 0;
-            vmcb.save.efer = EFER_SVME; // Regla crítica AMD-V: EFER.SVME debe ser 1 también en el huésped
+            vmcb.save.efer = EFER_SVME; // Regla crítica AMD-V: EFER.SVME=1 también en huésped
             vmcb.save.cr0 = CR0_PE_ET;
             vmcb.save.cr3 = 0;
             vmcb.save.cr4 = 0;
@@ -507,15 +533,32 @@ impl Kaishakunin {
             vmcb.save.rax = 0;
             vmcb.save.g_pat = DEFAULT_G_PAT;
 
-            // Entrar al huésped mediante el trampolín en ensamblador puro
+            let wd_before = idt::watchdog_fires();
+
+            // Armar Watchdog one-shot y ejecutar huésped rodeado por RDTSC serializado
+            apic::arm_watchdog(apic::DEFAULT_WATCHDOG_TICKS);
+            let t0 = rdtsc_serialized();
             svm_run_guest(self.vmcb_phys);
+            let t1 = rdtsc_serialized();
+            apic::disarm_watchdog();
+
+            let exitcode = ptr::read_volatile(&vmcb.control.exitcode);
+
+            // Si salimos por VMEXIT_INTR (0x060), drenar la IRQ pendiente hacia la IDT + EOI
+            if exitcode == VMEXIT_INTR {
+                asm!("sti", "nop", "nop", "cli", options(nomem, nostack));
+            }
+
+            let wd_after = idt::watchdog_fires();
 
             Ok(ForensicReport {
-                exitcode: ptr::read_volatile(&vmcb.control.exitcode),
+                exitcode,
                 exitinfo1: ptr::read_volatile(&vmcb.control.exitinfo1),
                 exitinfo2: ptr::read_volatile(&vmcb.control.exitinfo2),
                 guest_rip: ptr::read_volatile(&vmcb.save.rip),
                 guest_rax: ptr::read_volatile(&vmcb.save.rax),
+                cycles: t1.wrapping_sub(t0),
+                watchdog_fires: wd_after.saturating_sub(wd_before),
             })
         }
     }
