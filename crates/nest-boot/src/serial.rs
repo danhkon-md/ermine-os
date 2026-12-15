@@ -1,13 +1,16 @@
-//! Drivers mínimos de puertos serie 16550A: COM1 (`0x3F8`, texto) y COM2 (`0x2F8`, binario crudo NKCP).
+//! Drivers mínimos de puertos serie 16550A: COM1 (`0x3F8`, texto idempotente) y COM2 (`0x2F8`, binario NKCP).
 
 use core::arch::asm;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const COM1_PORT: u16 = 0x3F8;
 pub const COM2_PORT: u16 = 0x2F8;
 
 const LSR_THRE: u8 = 1 << 5; // Transmitter Holding Register Empty (0x20)
 const LSR_TEMT: u8 = 1 << 6; // Transmitter Empty (0x40)
+
+static COM1_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 unsafe fn outb(port: u16, val: u8) {
@@ -50,6 +53,11 @@ impl SerialPort {
     }
 
     #[inline]
+    pub const fn existing(base: u16) -> Self {
+        Self { base }
+    }
+
+    #[inline]
     fn is_transmit_empty(&self) -> bool {
         unsafe { (inb(self.base + 5) & LSR_THRE) != 0 }
     }
@@ -86,8 +94,17 @@ impl SerialPort {
 pub struct Com1(SerialPort);
 
 impl Com1 {
+    /// Inicializa `COM1` una sola vez (idempotente): `panic` y los handlers de excepción
+    /// jamás reinicializan ni vacían la FIFO perdiendo logs previos.
     pub fn init() -> Self {
-        Self(SerialPort::init(COM1_PORT))
+        if COM1_INITIALIZED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Self(SerialPort::init(COM1_PORT))
+        } else {
+            Self(SerialPort::existing(COM1_PORT))
+        }
     }
 
     #[inline]

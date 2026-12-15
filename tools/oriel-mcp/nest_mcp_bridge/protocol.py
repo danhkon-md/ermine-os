@@ -38,6 +38,10 @@ ARENA_NAMES: dict[int, str] = {
     2: "arena_hostile_cli",
     3: "arena_npf_violation",
     4: "arena_infinite_spin",
+    5: "arena_hostile_clgi",
+    6: "arena_hostile_io",
+    7: "arena_hostile_msr",
+    8: "arena_hostile_invd",
 }
 
 VERDICT_NAMES: dict[int, str] = {
@@ -66,7 +70,9 @@ def encode_boot_info(
     if len(cpu_vendor) != 12:
         raise ValueError("cpu_vendor debe medir exactamente 12 bytes")
     payload = BOOT_INFO_STRUCT.pack(cpu_vendor, features, kernel_pa, hhdm_offset)
-    header_prefix = struct.pack("<4sBBHI", NKCP_MAGIC, NKCP_VERSION, MSG_BOOT_INFO, BOOT_INFO_SIZE, seq)
+    header_prefix = struct.pack(
+        "<4sBBHI", NKCP_MAGIC, NKCP_VERSION, MSG_BOOT_INFO, BOOT_INFO_SIZE, seq
+    )
     crc = crc32_ieee(header_prefix + payload)
     return header_prefix + struct.pack("<I", crc) + payload
 
@@ -121,7 +127,10 @@ def _decode_features(mask: int) -> list[str]:
 
 
 def parse_stream(data: bytes, *, check_sequence: bool = True) -> list[dict[str, Any]]:
-    """Decodifica y valida estrictamente un flujo binario NKCP v1 completo."""
+    """Decodifica y valida estrictamente un flujo binario NKCP v1 (1+ tramas, empezando por BootInfo)."""
+    if not data:
+        raise NkcpProtocolError("Flujo NKCP vacío: se requiere al menos la trama inicial BootInfo")
+
     frames: list[dict[str, Any]] = []
     offset = 0
     total_len = len(data)
@@ -160,7 +169,13 @@ def parse_stream(data: bytes, *, check_sequence: bool = True) -> list[dict[str, 
                 f"necesita {HEADER_SIZE + payload_len} B, disponibles {total_len - offset} B"
             )
 
-        if check_sequence and seq != expected_seq:
+        if offset == 0:
+            if msg_type != MSG_BOOT_INFO or seq != 0:
+                raise NkcpProtocolError(
+                    f"La primera trama NKCP debe ser BootInfo (msg_type=1, seq=0), "
+                    f"recibido msg_type={msg_type}, seq={seq}"
+                )
+        elif check_sequence and seq != expected_seq:
             raise NkcpProtocolError(
                 f"Secuencia NKCP discontinua en offset {offset}: recibido={seq}, esperado={expected_seq}"
             )

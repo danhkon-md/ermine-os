@@ -1,10 +1,12 @@
-KERNEL_BIN := target/x86_64-unknown-none/release/nest-boot
-ISO_ROOT   := target/iso_root
-ISO_OUT    := nest.iso
-COM2_OUT   := target/oriel-com2.bin
-LIMINE_DIR := ./limine
+KERNEL_BIN   := target/x86_64-unknown-none/release/nest-boot
+ISO_ROOT     := target/iso_root
+ISO_OUT      := nest.iso
+COM2_OUT     := target/oriel-com2.bin
+LIMINE_DIR   := ./limine
+QEMU_TIMEOUT ?= 15s
+BUDGET_BYTES := 32768
 
-.PHONY: build iso run size clean
+.PHONY: build iso run size size-check clean
 
 build:
 	cargo +nightly build --release -p nest-boot
@@ -27,12 +29,26 @@ iso: build
 
 run: iso
 	rm -f $(COM2_OUT)
-	qemu-system-x86_64 -M q35 -m 256M -enable-kvm -cpu host \
+	timeout $(QEMU_TIMEOUT) qemu-system-x86_64 -M q35 -m 256M -enable-kvm -cpu host \
 		-cdrom $(ISO_OUT) -serial stdio -serial file:$(COM2_OUT) \
 		-display none -no-reboot
 
 size: build
 	cargo +nightly size --release -p nest-boot
+
+size-check: build
+	@cargo +nightly size --release -p nest-boot -- -A | awk -v limit=$(BUDGET_BYTES) '\
+		$$1 == ".text"   { t = $$2 } \
+		$$1 == ".rodata" { r = $$2 } \
+		END { \
+			total = t + r; \
+			printf "[SIZE-CHECK] .text=%d B, .rodata=%d B, total=%d B (budget=%d B)\n", t, r, total, limit; \
+			if (total == 0 || total > limit) { \
+				printf "[SIZE-CHECK] FAIL: .text + .rodata (%d B) excede %d B\n", total, limit; \
+				exit 1; \
+			} \
+			printf "[SIZE-CHECK] PASS (%.1f%% del presupuesto de 32 KiB)\n", (total * 100.0) / limit; \
+		}'
 
 clean:
 	cargo clean

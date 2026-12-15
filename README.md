@@ -50,26 +50,24 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 
 ---
 
-### 4. Anatomy of Ermine
+### 4. Current Implementation Status (Phase 2C)
 
-| Component | Role in the system |
-|---|---|
-| **Ermine** | Complete operating system, identity, and main CLI |
-| **NEST** | Post-Unix kernel and portable `.nest` capsule format |
-| **Molt** | Seppuku Protocol engine (controlled abdication to bare metal) |
-| **Kaishakunin** | Immutable hypervisor micro-monitor (`< 32 KiB`) |
-| **Cairn** | Orthogonal store (`cairn-store`) with *shadow paging* and dual A/B superblocks |
-| **Oriel** | **NKCP** binary channel and **MCP** bridge (`oriel-mcp`) for AI-assisted operation |
-| **Vellum** | Declarative capability manifests (`.vellum`) |
-| **`eft`** | CLI package manager and AOT transmuter |
-| **Husk** | Isolation and legacy-compatibility layer at the boundary |
-| **Aerie** | Community registry of arenas and recipes |
+| Subsystem / Crate | Status | Details |
+|---|---|---|
+| `crates/nest-boot` (AMD-V / SVM + NPT) | **Implemented & verified** | Limine v8 higher-half, own 64-bit GDT/TSS (`IST1`/`IST2`), 34-gate IDT (`0..31` + `0x40` + `0xFF`), `HOST_VMCB` preserving `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, 4-level NPT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), `LAPIC IRR` clean drain, `.text + .rodata = 16 607 B` (`< 32 KiB` enforced by `make size-check`) |
+| `crates/molt-arena` (8 ASM arenas) | **Implemented & verified** | 8/8 arenas validated in QEMU/KVM (`arena_clean`, `arena_hostile_cli`, `arena_npf_violation`, `arena_infinite_spin`, `arena_hostile_clgi`, `arena_hostile_io`, `arena_hostile_msr`, `arena_hostile_invd`) |
+| `crates/nest-core` (NKCP v1) | **Implemented & verified** | `#![no_std]` binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B, `NkcpForensicReport` 64 B), bitwise CRC-32 IEEE, exact-length validation, host unit tests |
+| `tools/oriel-mcp` (Oriel offline + MCP) | **Implemented & verified** | Offline binary decoder (`COM2` 9 frames / 688 B), CLI JSON reporter, `FastMCP("oriel-nkcp")` server (16 MiB cap), golden fixture + live QEMU pytest suite |
+| Intel VT-x (`VMX` / `EPT`) & Ring 3 fallback | **Planned** | CPUID detection active; VMCS/EPT monitor not implemented yet |
+| `crates/cairn-store` | **Planned (empty)** | Orthogonal store with shadow paging & dual A/B superblocks |
+| `crates/nest-host`, `crates/eft-cli`, `Husk`, `Vellum`, `Aerie` | **Planned (empty)** | Symbiotic mode, AOT transmutation, `.vellum` manifests |
+| Oriel live streaming (bi-directional `COM2`) | **Planned** | Currently offline capture (`target/oriel-com2.bin`) |
 
 ---
 
 ### 5. Steel rules of the project
 
-1. **Inviolable budget:** the *Kaishakunin* executable must always remain below **32 KiB**.
+1. **Inviolable budget:** the *Kaishakunin* executable (`.text + .rodata`) must always remain below **32 KiB** (enforced via `make size-check`).
 2. **Zero POSIX in the kernel:** `fork`, Unix paths, and UID/GID models never enter `nest-core`, `nest-boot`, or `cairn-store`.
 3. **Verifiable evidence:** every advance is validated on QEMU/KVM and real hardware with literal outputs, audited ELF sizes (`cargo size`), and a chronological record in [`docs/devlog/`](docs/devlog/).
 4. **Reversibility first:** failing must be cheap, immediate, and harmless.
@@ -78,7 +76,7 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 
 ### Documentation and devlog
 
-* [02. Kaishakunin: AMD-V (SVM) Hypervisor, VMCB & NPT Isolation](docs/wiki/02-kaishakunin-svm-y-npt.md)
+* [02. Kaishakunin: AMD-V (SVM) Hypervisor, VMCB, NPT & APIC Watchdog](docs/wiki/02-kaishakunin-svm-y-npt.md)
 * [03. NKCP v1 Binary Protocol & Oriel Bridge (`COM2` + MCP)](docs/wiki/03-protocolo-nkcp.md)
 * [Engineering devlog](docs/devlog/)
 * [Engineering rules manual (`GEMINI.md`)](GEMINI.md)

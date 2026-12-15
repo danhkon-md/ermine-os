@@ -12,6 +12,10 @@ fn main() {
         ("arena_hostile_cli.S", "arena_hostile_cli.bin"),
         ("arena_npf_violation.S", "arena_npf_violation.bin"),
         ("arena_infinite_spin.S", "arena_infinite_spin.bin"),
+        ("arena_hostile_clgi.S", "arena_hostile_clgi.bin"),
+        ("arena_hostile_io.S", "arena_hostile_io.bin"),
+        ("arena_hostile_msr.S", "arena_hostile_msr.bin"),
+        ("arena_hostile_invd.S", "arena_hostile_invd.bin"),
     ];
 
     for (src_name, bin_name) in arenas {

@@ -1,6 +1,7 @@
-/* Ermine / NEST — Trampolín AMD-V (SVM) para el micro-monitor Kaishakunin */
+/* Ermine / NEST — Trampolín AMD-V (SVM) con preservación de TR/TSS/FS/GS/LDTR del host */
 .section .text, "ax", @progbits
 
+/* void svm_run_guest(u64 guest_vmcb_pa [rdi], u64 host_vmcb_pa [rsi]) */
 .global svm_run_guest
 .type svm_run_guest, @function
 svm_run_guest:
@@ -12,9 +13,9 @@ svm_run_guest:
     push r14
     push r15
 
-    /* rdi = dirección física del VMCB (alineado a 4 KiB) */
-    mov rax, rdi
-    push rax
+    /* Conservar punteros físicos en pila del host */
+    push rsi        /* [rsp + 8] = host_vmcb_pa  */
+    push rdi        /* [rsp + 0] = guest_vmcb_pa */
 
     /* Limpiar GPRs hacia el huésped para evitar fugas de estado del host */
     xor rbx, rbx
@@ -32,19 +33,24 @@ svm_run_guest:
     xor r14, r14
     xor r15, r15
 
-    /* Proteger el host con GIF=0 mientras H_IF=1 habilita #VMEXIT(0x060)
-       bajo V_INTR_MASKING=1 durante la ejecución del huésped. */
+    /* Proteger el host con GIF=0, guardar TR/FS/GS/LDTR del host en HOST_VMCB,
+       ejecutar el huésped con H_IF=1 (V_INTR_MASKING=1) y restaurar TR/estado del host. */
     clgi
     sti
+    mov rax, [rsp + 8]
+    vmsave rax
+    mov rax, [rsp]
     vmload rax
     vmrun rax
     mov rax, [rsp]
     vmsave rax
+    mov rax, [rsp + 8]
+    vmload rax
     cli
     stgi
 
     /* Restaurar pila y registros callee-saved del host */
-    pop rax
+    add rsp, 16
     pop r15
     pop r14
     pop r13

@@ -10,6 +10,8 @@ from mcp.server.fastmcp import FastMCP
 
 from .protocol import NkcpProtocolError, parse_stream
 
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024  # 16 MiB límite estricto antes de leer a memoria
+
 mcp = FastMCP("oriel-nkcp")
 
 
@@ -22,6 +24,15 @@ def oriel_inspect_capture(path: str) -> dict[str, Any]:
             "status": "FAIL",
             "path": str(capture_path),
             "error": "Archivo de captura no encontrado",
+        }
+
+    file_size = capture_path.stat().st_size
+    if file_size > MAX_CAPTURE_BYTES:
+        return {
+            "status": "FAIL",
+            "path": str(capture_path),
+            "bytes": file_size,
+            "error": f"Archivo excede el límite máximo de {MAX_CAPTURE_BYTES} bytes (16 MiB)",
         }
 
     raw = capture_path.read_bytes()

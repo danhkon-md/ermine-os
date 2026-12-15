@@ -1,12 +1,14 @@
-//! IDT mínima de 256 entradas, enmascaramiento del PIC legado 8259 y handlers del Watchdog.
+//! IDT con cobertura completa de excepciones (0..31), NMI sobre IST2, #DF sobre IST1,
+//! Watchdog LAPIC (0x40) con drenado de borde limpio y vector espurio (0xFF).
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::apic::{self, VECTOR_SPURIOUS, VECTOR_WATCHDOG};
+use super::gdt::KERNEL_CS;
 use super::nest_halt;
 use crate::serial::Com1;
 
@@ -14,11 +16,14 @@ const PIC1_DATA: u16 = 0x21;
 const PIC2_DATA: u16 = 0xA1;
 
 const IDT_TYPE_INTERRUPT_GATE: u8 = 0x8E; // Present=1, DPL=0, Interrupt Gate 64-bit
+const IST_NONE: u8 = 0;
+const IST_DF: u8 = 1;
+const IST_NMI: u8 = 2;
+
+pub const ACTIVE_GATES_COUNT: usize = 34; // 32 excepciones (0..31) + 0x40 Watchdog + 0xFF espurio
 
 extern "C" {
-    fn isr_df();
-    fn isr_gp();
-    fn isr_pf();
+    static isr_exception_table: [u64; 32];
     fn isr_apic_timer();
     fn isr_spurious();
 }
@@ -48,11 +53,11 @@ impl IdtEntry {
         }
     }
 
-    fn interrupt_gate(handler_addr: u64, cs_selector: u16) -> Self {
+    fn interrupt_gate(handler_addr: u64, cs_selector: u16, ist: u8) -> Self {
         Self {
             offset_low: handler_addr as u16,
             selector: cs_selector,
-            ist: 0,
+            ist: ist & 0x7,
             type_attr: IDT_TYPE_INTERRUPT_GATE,
             offset_mid: (handler_addr >> 16) as u16,
             offset_high: (handler_addr >> 32) as u32,
@@ -90,8 +95,17 @@ const _: () = {
     assert!(size_of::<IdtTable>() == 4096);
 };
 
-/// Contador global de disparos del Watchdog del Local APIC Timer (vector 0x40).
+/// Contador de disparos genuinos del Watchdog (rescate de `EXIT == 0x060`).
 pub static WATCHDOG_FIRES: AtomicU64 = AtomicU64::new(0);
+
+/// Contador de drenados de borde del Watchdog (IRQs pendientes fuera de `0x060`).
+pub static WATCHDOG_EDGE_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// Bandera de drenado de borde para evitar contaminar `WATCHDOG_FIRES`.
+static DRAINING_EDGE: AtomicBool = AtomicBool::new(false);
+
+/// Contador de NMIs recibidas en el host (vector 2 sobre IST2).
+pub static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 unsafe fn outb(port: u16, val: u8) {
@@ -101,13 +115,6 @@ unsafe fn outb(port: u16, val: u8) {
         in("al") val,
         options(nomem, nostack, preserves_flags),
     );
-}
-
-#[inline]
-unsafe fn read_cs() -> u16 {
-    let cs: u16;
-    asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
-    cs
 }
 
 #[inline]
@@ -125,21 +132,27 @@ pub fn mask_legacy_pic() {
     }
 }
 
-/// Instala la IDT mínima de 256 entradas con excepciones críticas, Watchdog (0x40) y espurio (0xFF).
+/// Instala la IDT con los 34 gates activos (0..31, 0x40, 0xFF) usando `KERNEL_CS = 0x08`.
 pub fn init() -> u16 {
     mask_legacy_pic();
 
     unsafe {
-        let cs = read_cs();
+        let cs = KERNEL_CS;
         let table = &mut *IDT.0.get();
 
-        table.entries[8] = IdtEntry::interrupt_gate(isr_df as *const () as u64, cs);
-        table.entries[13] = IdtEntry::interrupt_gate(isr_gp as *const () as u64, cs);
-        table.entries[14] = IdtEntry::interrupt_gate(isr_pf as *const () as u64, cs);
+        for vec in 0..32usize {
+            let ist = match vec {
+                2 => IST_NMI,
+                8 => IST_DF,
+                _ => IST_NONE,
+            };
+            table.entries[vec] = IdtEntry::interrupt_gate(isr_exception_table[vec], cs, ist);
+        }
+
         table.entries[VECTOR_WATCHDOG as usize] =
-            IdtEntry::interrupt_gate(isr_apic_timer as *const () as u64, cs);
+            IdtEntry::interrupt_gate(isr_apic_timer as *const () as u64, cs, IST_NONE);
         table.entries[VECTOR_SPURIOUS as usize] =
-            IdtEntry::interrupt_gate(isr_spurious as *const () as u64, cs);
+            IdtEntry::interrupt_gate(isr_spurious as *const () as u64, cs, IST_NONE);
 
         let idtr = Idtr {
             limit: (size_of::<IdtTable>() - 1) as u16,
@@ -156,10 +169,41 @@ pub fn watchdog_fires() -> u64 {
     WATCHDOG_FIRES.load(Ordering::Acquire)
 }
 
+#[inline]
+pub fn watchdog_edge_drains() -> u64 {
+    WATCHDOG_EDGE_DRAINS.load(Ordering::Acquire)
+}
+
+/// Drena una interrupción pendiente del Watchdog (vector 0x40) sin contaminar `WATCHDOG_FIRES`.
+pub fn drain_edge_watchdog_irq() {
+    DRAINING_EDGE.store(true, Ordering::Release);
+    unsafe {
+        asm!("sti", "nop", "nop", "cli", options(nomem, nostack));
+    }
+    DRAINING_EDGE.store(false, Ordering::Release);
+}
+
+/// Drena una interrupción genuina del Watchdog tras `EXITCODE == 0x060`.
+pub fn drain_watchdog_irq() {
+    DRAINING_EDGE.store(false, Ordering::Release);
+    unsafe {
+        asm!("sti", "nop", "nop", "cli", options(nomem, nostack));
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn nest_apic_timer_handler() {
-    WATCHDOG_FIRES.fetch_add(1, Ordering::AcqRel);
+    if DRAINING_EDGE.load(Ordering::Acquire) {
+        WATCHDOG_EDGE_DRAINS.fetch_add(1, Ordering::AcqRel);
+    } else {
+        WATCHDOG_FIRES.fetch_add(1, Ordering::AcqRel);
+    }
     apic::send_eoi();
+}
+
+#[no_mangle]
+pub extern "C" fn nest_nmi_handler() {
+    NMI_COUNT.fetch_add(1, Ordering::AcqRel);
 }
 
 #[no_mangle]

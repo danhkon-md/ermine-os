@@ -19,7 +19,10 @@ Cada trama en el flujo continuo de `COM2` se compone de una cabecera fija de **1
 
 - **Algoritmo de integridad:** CRC-32/ISO-HDLC IEEE (polinomio reflejado `0xEDB8_8320`, vector estándar `"123456789"` → `0xCBF43926`).
 - **Cobertura exacta:** `crc32(header[0..12] || payload[0..payload_len])`, bit a bit idéntico a `zlib.crc32` en Python.
-- **Implementación en núcleo:** bucle bit a bit sin tabla de 1 KiB para preservar el presupuesto de **32 KiB** del *Kaishakunin*.
+- **Reglas estrictas de validación (Fase 2C):**
+  - `nest_core::validate_frame` exige longitud exacta (`frame.len() == total_len`, rechazando tanto truncado como `TrailingBytes`).
+  - `parse_stream` en Python rechaza flujos vacíos, exige que la primera trama sea `BootInfo` con `seq == 0` y acepta cualquier número de tramas válidas subsecuentes con secuencia monotónica.
+  - `oriel_inspect_capture` impone un límite de tamaño de archivo de **16 MiB** antes de leer a memoria.
 
 ---
 
@@ -49,30 +52,27 @@ Cada trama en el flujo continuo de `COM2` se compone de una cabecera fija de **1
 
 | Offset | Tamaño | Tipo Rust | Formato Python | Campo | Descripción |
 |---:|---:|---|---|---|---|
-| `0x00` | 4 B | `u32` | `I` | `arena_id` | `1=arena_clean`, `2=arena_hostile_cli`, `3=arena_npf_violation`, `4=arena_infinite_spin` |
+| `0x00` | 4 B | `u32` | `I` | `arena_id` | `1=arena_clean`, `2=arena_hostile_cli`, `3=arena_npf_violation`, `4=arena_infinite_spin`, `5=arena_hostile_clgi`, `6=arena_hostile_io`, `7=arena_hostile_msr`, `8=arena_hostile_invd` |
 | `0x04` | 4 B | `u32` | `I` | `verdict` | `0 = FAIL`, `1 = RESCUED_OK` |
-| `0x08` | 8 B | `u64` | `Q` | `exit_code` | `VMCB.exitcode` (`0x081`, `0x078`, `0x400`, `0x060`) |
-| `0x10` | 8 B | `u64` | `Q` | `exit_info1` | `VMCB.exitinfo1` (flags de error en `#NPF`) |
-| `0x18` | 8 B | `u64` | `Q` | `exit_info2` | `VMCB.exitinfo2` (GPA culpable en `#NPF`) |
+| `0x08` | 8 B | `u64` | `Q` | `exit_code` | `VMCB.exitcode` (`0x081`, `0x078`, `0x400`, `0x060`, `0x085`, `0x07B`, `0x07C`, `0x076`) |
+| `0x10` | 8 B | `u64` | `Q` | `exit_info1` | `VMCB.exitinfo1` (flags `#NPF`, puerto `IOIO` en bits `31:16`, `1=WRMSR`) |
+| `0x18` | 8 B | `u64` | `Q` | `exit_info2` | `VMCB.exitinfo2` (GPA culpable en `#NPF` o siguiente `RIP` en `IOIO`) |
 | `0x20` | 8 B | `u64` | `Q` | `guest_rip` | `VMCB.save.rip` en el instante del `#VMEXIT` |
 | `0x28` | 8 B | `u64` | `Q` | `guest_rax` | `VMCB.save.rax` en el instante del `#VMEXIT` |
 | `0x30` | 8 B | `u64` | `Q` | `tsc_cycles` | Delta serializado (`lfence; rdtsc`) de ejecución de la arena |
-| `0x38` | 8 B | `u64` | `Q` | `watchdog_fires` | Disparos del Watchdog LAPIC registrados durante la arena |
+| `0x38` | 8 B | `u64` | `Q` | `watchdog_fires` | Disparos genuinos del Watchdog LAPIC registrados durante la arena |
 
 ---
 
 ## 3. Transporte `COM2` y Puente MCP Oriel (`tools/oriel-mcp`)
 
-- **Núcleo (`crates/nest-boot/src/serial.rs`):** `COM2` (`0x2F8`, 115200 8N1) transmite bytes crudos sin traducción `\n` → `\r\n`. Antes de entrar a `nest_halt`, `Com2::flush()` espera el bit 6 (`TEMT`, `0x40`) del registro `LSR` (`0x2F8 + 5`) para garantizar la salida íntegra de las 5 tramas (**48 B + 4 × 80 B = 368 bytes exactos**).
-- **Captura QEMU (`Makefile`):** `-serial stdio` (COM1 texto) seguido de `-serial file:target/oriel-com2.bin` (COM2 binario, truncado con `rm -f` al inicio de cada corrida).
+- **Núcleo (`crates/nest-boot/src/serial.rs`):** `COM2` (`0x2F8`, 115200 8N1) transmite bytes crudos sin traducción `\n` → `\r\n`. Antes de entrar a `nest_halt`, `Com2::flush()` espera el bit 6 (`TEMT`, `0x40`) del registro `LSR` (`0x2F8 + 5`) para garantizar la salida íntegra de las **9 tramas (48 B + 8 × 80 B = 688 bytes exactos)**. Si la arena `arena_hostile_io` lograra filtrar 1 solo byte hacia `0x2F8`, la captura excedería 688 bytes y fallaría el parser/CRC.
+- **Captura QEMU (`Makefile`):** `-serial stdio` (COM1 texto) seguido de `-serial file:target/oriel-com2.bin` (COM2 binario, limpiado con `rm -f` al inicio de cada corrida y ejecutado bajo `timeout 15s`).
 - **Decodificador CLI:**
   ```bash
   cd tools/oriel-mcp
   uv run python -m nest_mcp_bridge.cli ../../target/oriel-com2.bin
   ```
-- **Servidor MCP (`FastMCP("oriel-nkcp")`):** `nest_mcp_bridge/server.py` expone la herramienta `oriel_inspect_capture(path: str)` sobre transporte `stdio`, redirigiendo todo log de arranque exclusivamente a `sys.stderr`.
-- **Verificación automatizada:**
-  ```bash
-  cargo test -p nest-core --target x86_64-unknown-linux-gnu
-  cd tools/oriel-mcp && uv run pytest -v
-  ```
+- **Servidor MCP (`FastMCP("oriel-nkcp")`):** `nest_mcp_bridge/server.py` expone `oriel_inspect_capture(path: str)` sobre `stdio` (con límite 16 MiB y logs exclusivamente a `sys.stderr`).
+- **Verificación hermética y *golden fixture*:**
+  - `tools/oriel-mcp/tests/fixtures/nkcp_golden.bin` (688 B reales versionados) se valida siempre en `uv run pytest`, incluso en entornos sin QEMU; el test contra `target/oriel-com2.bin` es opcional vía `@pytest.mark.skipif`.

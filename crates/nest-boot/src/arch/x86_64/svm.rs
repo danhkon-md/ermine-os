@@ -1,4 +1,4 @@
-//! Motor AMD-V (SVM) y aislamiento NPT del micro-monitor Kaishakunin.
+//! Motor AMD-V (SVM), aislamiento NPT, confinamiento IOPM/MSRPM y Watchdog del Kaishakunin.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -20,21 +20,80 @@ const EFER_SVME: u64 = 1 << 12;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 
 // Intercepts del VMCB (Control Area)
-const INTERCEPT_INTR: u32 = 1 << 0;
-const INTERCEPT_HLT: u32 = 1 << 24;
-const INTERCEPT_SHUTDOWN: u32 = 1 << 31;
-const INTERCEPT_VMRUN: u32 = 1 << 0;
-const INTERCEPT_VMMCALL: u32 = 1 << 1;
+// Offset 0x000 (intercept_cr): escrituras a CR0 (bit 16) y CR4 (bit 20)
+const INTERCEPT_CR0_WRITE: u32 = 1 << 16;
+const INTERCEPT_CR4_WRITE: u32 = 1 << 20;
+
+// Offset 0x00C (intercept_misc1, base 0x60)
+const INTERCEPT_INTR: u32 = 1 << 0; // 0x060
+const INTERCEPT_NMI: u32 = 1 << 1; // 0x061
+const INTERCEPT_INVD: u32 = 1 << 22; // 0x076
+const INTERCEPT_HLT: u32 = 1 << 24; // 0x078
+const INTERCEPT_IOIO_PROT: u32 = 1 << 27; // 0x07B
+const INTERCEPT_MSR_PROT: u32 = 1 << 28; // 0x07C
+const INTERCEPT_SHUTDOWN: u32 = 1 << 31; // 0x07F
+
+// Offset 0x010 (intercept_misc2, base 0x80)
+const INTERCEPT_VMRUN: u32 = 1 << 0; // 0x080 (obligatorio = 1)
+const INTERCEPT_VMMCALL: u32 = 1 << 1; // 0x081
+const INTERCEPT_VMLOAD: u32 = 1 << 2; // 0x082
+const INTERCEPT_VMSAVE: u32 = 1 << 3; // 0x083
+const INTERCEPT_STGI: u32 = 1 << 4; // 0x084
+const INTERCEPT_CLGI: u32 = 1 << 5; // 0x085
+const INTERCEPT_SKINIT: u32 = 1 << 6; // 0x086
+const INTERCEPT_WBINVD: u32 = 1 << 9; // 0x089 (AMD64 APM Vol. 2 Tabla B-1)
+const INTERCEPT_XSETBV: u32 = 1 << 13; // 0x08D
 
 // Control de interrupciones virtuales en VMCB offset 0x060
 const INT_CTL_V_INTR_MASKING: u64 = 1 << 24;
 
 // Códigos VMEXIT oficiales (AMD64 APM Vol. 2, Apéndice C)
+pub const VMEXIT_CR0_WRITE: u64 = 0x010;
+pub const VMEXIT_CR4_WRITE: u64 = 0x014;
 pub const VMEXIT_INTR: u64 = 0x060;
+pub const VMEXIT_NMI: u64 = 0x061;
+pub const VMEXIT_INVD: u64 = 0x076;
 pub const VMEXIT_HLT: u64 = 0x078;
+pub const VMEXIT_IOIO: u64 = 0x07B;
+pub const VMEXIT_MSR: u64 = 0x07C;
+pub const VMEXIT_SHUTDOWN: u64 = 0x07F;
+pub const VMEXIT_VMRUN: u64 = 0x080;
 pub const VMEXIT_VMMCALL: u64 = 0x081;
+pub const VMEXIT_VMLOAD: u64 = 0x082;
+pub const VMEXIT_VMSAVE: u64 = 0x083;
+pub const VMEXIT_STGI: u64 = 0x084;
+pub const VMEXIT_CLGI: u64 = 0x085;
+pub const VMEXIT_SKINIT: u64 = 0x086;
+pub const VMEXIT_WBINVD: u64 = 0x089;
+pub const VMEXIT_XSETBV: u64 = 0x08D;
 pub const VMEXIT_NPF: u64 = 0x400;
 pub const VMEXIT_INVALID: u64 = u64::MAX;
+
+pub fn vmexit_name(code: u64) -> &'static str {
+    match code {
+        VMEXIT_CR0_WRITE => "CR0_WRITE",
+        VMEXIT_CR4_WRITE => "CR4_WRITE",
+        VMEXIT_INTR => "INTR",
+        VMEXIT_NMI => "NMI",
+        VMEXIT_INVD => "INVD",
+        VMEXIT_HLT => "HLT",
+        VMEXIT_IOIO => "IOIO",
+        VMEXIT_MSR => "MSR",
+        VMEXIT_SHUTDOWN => "SHUTDOWN",
+        VMEXIT_VMRUN => "VMRUN",
+        VMEXIT_VMMCALL => "VMMCALL",
+        VMEXIT_VMLOAD => "VMLOAD",
+        VMEXIT_VMSAVE => "VMSAVE",
+        VMEXIT_STGI => "STGI",
+        VMEXIT_CLGI => "CLGI",
+        VMEXIT_SKINIT => "SKINIT",
+        VMEXIT_WBINVD => "WBINVD",
+        VMEXIT_XSETBV => "XSETBV",
+        VMEXIT_NPF => "NPF",
+        VMEXIT_INVALID => "INVALID",
+        _ => "UNKNOWN",
+    }
+}
 
 // Flags de página NPT (AMD-V exige bit User en todos los niveles NPT)
 const NPT_PRESENT: u64 = 1 << 0;
@@ -60,6 +119,34 @@ struct Page4K {
 impl Page4K {
     const fn zeroed() -> Self {
         Self { bytes: [0; 4096] }
+    }
+}
+
+/// Bitmap físico IOPM de 12 KiB (3 páginas contiguas) en `.bss`, rellenado a `0xFF` en arranque.
+#[repr(C, align(4096))]
+struct Iopm {
+    bytes: [u8; 3 * 4096],
+}
+
+impl Iopm {
+    const fn zeroed() -> Self {
+        Self {
+            bytes: [0; 3 * 4096],
+        }
+    }
+}
+
+/// Bitmap físico MSRPM de 8 KiB (2 páginas contiguas) en `.bss`, rellenado a `0xFF` en arranque.
+#[repr(C, align(4096))]
+struct Msrpm {
+    bytes: [u8; 2 * 4096],
+}
+
+impl Msrpm {
+    const fn zeroed() -> Self {
+        Self {
+            bytes: [0; 2 * 4096],
+        }
     }
 }
 
@@ -276,8 +363,10 @@ impl Vmcb {
     }
 }
 
-// Verificación en tiempo de compilación de todos los offsets críticos del VMCB
+// Verificación en tiempo de compilación de todos los tamaños y offsets críticos
 const _: () = {
+    assert!(size_of::<Iopm>() == 3 * 4096);
+    assert!(size_of::<Msrpm>() == 2 * 4096);
     assert!(size_of::<VmcbControlArea>() == 0x400);
     assert!(size_of::<VmcbSaveArea>() == 0xC00);
     assert!(size_of::<Vmcb>() == 0x1000);
@@ -285,8 +374,13 @@ const _: () = {
     assert!(offset_of!(Vmcb, control) == 0x000);
     assert!(offset_of!(Vmcb, save) == 0x400);
 
+    assert!(offset_of!(VmcbControlArea, intercept_cr) == 0x000);
+    assert!(offset_of!(VmcbControlArea, intercept_dr) == 0x004);
+    assert!(offset_of!(VmcbControlArea, intercept_exceptions) == 0x008);
     assert!(offset_of!(VmcbControlArea, intercept_misc1) == 0x00C);
     assert!(offset_of!(VmcbControlArea, intercept_misc2) == 0x010);
+    assert!(offset_of!(VmcbControlArea, iopm_base_pa) == 0x040);
+    assert!(offset_of!(VmcbControlArea, msrpm_base_pa) == 0x048);
     assert!(offset_of!(VmcbControlArea, guest_asid) == 0x058);
     assert!(offset_of!(VmcbControlArea, tlb_control) == 0x05C);
     assert!(offset_of!(VmcbControlArea, int_ctl) == 0x060);
@@ -309,7 +403,7 @@ const _: () = {
     assert!(offset_of!(VmcbSaveArea, g_pat) == 0x268);
 };
 
-// Buffers estáticos en `.bss` alineados a 4 KiB (cero bytes en el binario ejecutable)
+// Buffers estáticos en `.bss` alineados a 4 KiB (cero bytes en el binario ejecutable en disco)
 struct StaticCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for StaticCell<T> {}
 
@@ -325,7 +419,10 @@ impl<T> StaticCell<T> {
 }
 
 static HSAVE_AREA: StaticCell<Page4K> = StaticCell::new(Page4K::zeroed());
+static HOST_VMCB: StaticCell<Vmcb> = StaticCell::new(Vmcb::zeroed());
 static VMCB_AREA: StaticCell<Vmcb> = StaticCell::new(Vmcb::zeroed());
+static IOPM_AREA: StaticCell<Iopm> = StaticCell::new(Iopm::zeroed());
+static MSRPM_AREA: StaticCell<Msrpm> = StaticCell::new(Msrpm::zeroed());
 static NPT_PML4: StaticCell<NptTable> = StaticCell::new(NptTable::zeroed());
 static NPT_PDPT: StaticCell<NptTable> = StaticCell::new(NptTable::zeroed());
 static NPT_PD: StaticCell<NptTable> = StaticCell::new(NptTable::zeroed());
@@ -366,7 +463,10 @@ pub struct ForensicReport {
 
 pub struct Kaishakunin {
     pub hsave_phys: u64,
+    pub host_vmcb_phys: u64,
     pub vmcb_phys: u64,
+    pub iopm_phys: u64,
+    pub msrpm_phys: u64,
     pub npt_cr3_phys: u64,
     pub arena_phys: u64,
 }
@@ -413,7 +513,7 @@ unsafe fn rdtsc_serialized() -> u64 {
 }
 
 impl Kaishakunin {
-    /// Inicializa AMD-V (SVM), MSRs del hipervisor y la jerarquía NPT de 4 niveles.
+    /// Inicializa AMD-V (SVM), bitmaps IOPM/MSRPM a `0xFF`, `HOST_VMCB` y jerarquía NPT de 4 niveles.
     pub fn init(cpu: &CpuInfo, exec_addr: ExecutableAddress) -> Result<Self, SvmError> {
         if !cpu.has_svm {
             return Err(SvmError::UnsupportedSvm);
@@ -422,18 +522,26 @@ impl Kaishakunin {
             return Err(SvmError::UnsupportedNpt);
         }
 
-        // Revisar VM_CR.SVMDIS antes de intentar habilitar EFER.SVME
         let vm_cr = unsafe { rdmsr(MSR_VM_CR) };
         if (vm_cr & VM_CR_SVMDIS) != 0 {
             return Err(SvmError::DisabledInBios);
         }
 
-        // Traducir direcciones virtuales de buffers estáticos alineados a 4 KiB -> físicas reales
+        // Traducir direcciones virtuales de todos los buffers estáticos alineados a 4 KiB
         let hsave_phys = exec_addr
             .virt_to_phys(HSAVE_AREA.as_mut_ptr() as u64)
             .ok_or(SvmError::AddressTranslationFailed)?;
+        let host_vmcb_phys = exec_addr
+            .virt_to_phys(HOST_VMCB.as_mut_ptr() as u64)
+            .ok_or(SvmError::AddressTranslationFailed)?;
         let vmcb_phys = exec_addr
             .virt_to_phys(VMCB_AREA.as_mut_ptr() as u64)
+            .ok_or(SvmError::AddressTranslationFailed)?;
+        let iopm_phys = exec_addr
+            .virt_to_phys(IOPM_AREA.as_mut_ptr() as u64)
+            .ok_or(SvmError::AddressTranslationFailed)?;
+        let msrpm_phys = exec_addr
+            .virt_to_phys(MSRPM_AREA.as_mut_ptr() as u64)
             .ok_or(SvmError::AddressTranslationFailed)?;
         let pml4_phys = exec_addr
             .virt_to_phys(NPT_PML4.as_mut_ptr() as u64)
@@ -456,6 +564,11 @@ impl Kaishakunin {
             let efer = rdmsr(MSR_EFER);
             wrmsr(MSR_EFER, efer | EFER_SVME);
             wrmsr(MSR_VM_HSAVE_PA, hsave_phys);
+
+            // Rellenar IOPM (12 KiB) y MSRPM (8 KiB) a 0xFF en tiempo de ejecución (denegar todo I/O y MSR)
+            ptr::write_bytes(IOPM_AREA.as_mut_ptr() as *mut u8, 0xFF, size_of::<Iopm>());
+            ptr::write_bytes(MSRPM_AREA.as_mut_ptr() as *mut u8, 0xFF, size_of::<Msrpm>());
+            ptr::write_bytes(HOST_VMCB.as_mut_ptr(), 0, 1);
         }
 
         // Construir jerarquía NPT de 4 niveles mapeando ÚNICAMENTE GPA 0x1000 -> arena_phys
@@ -478,20 +591,28 @@ impl Kaishakunin {
 
         Ok(Self {
             hsave_phys,
+            host_vmcb_phys,
             vmcb_phys,
+            iopm_phys,
+            msrpm_phys,
             npt_cr3_phys: pml4_phys,
             arena_phys,
         })
     }
 
-    /// Resetea la página de la arena y el VMCB, arma el Watchdog LAPIC, mide ciclos RDTSC,
-    /// ejecuta el huésped vía `VMRUN` y retorna el reporte forense completo.
+    /// Resetea la página de la arena y el VMCB, drena residuos IRR, arma el Watchdog calibrado,
+    /// ejecuta el huésped preservando TR en `HOST_VMCB` y retorna el reporte forense completo.
     pub fn run_arena(&self, code: &[u8]) -> Result<ForensicReport, SvmError> {
         if code.len() > 2048 {
             return Err(SvmError::ArenaTooLarge);
         }
 
         unsafe {
+            // Drenar cualquier residuo previo del vector 0x40 en LAPIC IRR antes de armar la arena
+            if apic::is_watchdog_irr_pending() {
+                idt::drain_edge_watchdog_irq();
+            }
+
             // Limpiar página de arena y copiar el binario plano en GPA 0x1000
             let arena_ptr = ARENA_PAGE.as_mut_ptr();
             ptr::write_bytes(arena_ptr, 0, 1);
@@ -501,9 +622,26 @@ impl Kaishakunin {
             let vmcb = &mut *VMCB_AREA.as_mut_ptr();
             ptr::write_bytes(vmcb as *mut Vmcb, 0, 1);
 
-            // Control Area: intercepciones obligatorias + INTR + V_INTR_MASKING + NPT + ASID >= 1
-            vmcb.control.intercept_misc1 = INTERCEPT_INTR | INTERCEPT_HLT | INTERCEPT_SHUTDOWN;
-            vmcb.control.intercept_misc2 = INTERCEPT_VMRUN | INTERCEPT_VMMCALL;
+            // Control Area: confinamiento total Ring 0 (CR0/CR4 write, NMI, INVD, HLT, IOIO, MSR, SVM ops, WBINVD, XSETBV)
+            vmcb.control.intercept_cr = INTERCEPT_CR0_WRITE | INTERCEPT_CR4_WRITE;
+            vmcb.control.intercept_misc1 = INTERCEPT_INTR
+                | INTERCEPT_NMI
+                | INTERCEPT_INVD
+                | INTERCEPT_HLT
+                | INTERCEPT_IOIO_PROT
+                | INTERCEPT_MSR_PROT
+                | INTERCEPT_SHUTDOWN;
+            vmcb.control.intercept_misc2 = INTERCEPT_VMRUN
+                | INTERCEPT_VMMCALL
+                | INTERCEPT_VMLOAD
+                | INTERCEPT_VMSAVE
+                | INTERCEPT_STGI
+                | INTERCEPT_CLGI
+                | INTERCEPT_SKINIT
+                | INTERCEPT_WBINVD
+                | INTERCEPT_XSETBV;
+            vmcb.control.iopm_base_pa = self.iopm_phys;
+            vmcb.control.msrpm_base_pa = self.msrpm_phys;
             vmcb.control.guest_asid = 1;
             vmcb.control.tlb_control = 1;
             vmcb.control.int_ctl = INT_CTL_V_INTR_MASKING;
@@ -521,7 +659,7 @@ impl Kaishakunin {
             vmcb.save.gs = data_seg;
 
             vmcb.save.cpl = 0;
-            vmcb.save.efer = EFER_SVME; // Regla crítica AMD-V: EFER.SVME=1 también en huésped
+            vmcb.save.efer = EFER_SVME;
             vmcb.save.cr0 = CR0_PE_ET;
             vmcb.save.cr3 = 0;
             vmcb.save.cr4 = 0;
@@ -535,18 +673,21 @@ impl Kaishakunin {
 
             let wd_before = idt::watchdog_fires();
 
-            // Armar Watchdog one-shot y ejecutar huésped rodeado por RDTSC serializado
-            apic::arm_watchdog(apic::DEFAULT_WATCHDOG_TICKS);
+            // Armar Watchdog calibrado (50 ms) y ejecutar huésped rodeado por RDTSC serializado
+            apic::arm_watchdog_ms(apic::WATCHDOG_WINDOW_MS);
             let t0 = rdtsc_serialized();
-            svm_run_guest(self.vmcb_phys);
+            svm_run_guest(self.vmcb_phys, self.host_vmcb_phys);
             let t1 = rdtsc_serialized();
             apic::disarm_watchdog();
 
             let exitcode = ptr::read_volatile(&vmcb.control.exitcode);
 
-            // Si salimos por VMEXIT_INTR (0x060), drenar la IRQ pendiente hacia la IDT + EOI
             if exitcode == VMEXIT_INTR {
-                asm!("sti", "nop", "nop", "cli", options(nomem, nostack));
+                // Drenar interrupción genuina del Watchdog hacia WATCHDOG_FIRES + EOI
+                idt::drain_watchdog_irq();
+            } else if apic::is_watchdog_irr_pending() {
+                // Drenar vencimiento en el borde sin contaminar WATCHDOG_FIRES ni la siguiente arena
+                idt::drain_edge_watchdog_irq();
             }
 
             let wd_after = idt::watchdog_fires();

@@ -24,12 +24,23 @@ Usa siempre los nombres oficiales en código, commits y documentación:
 * **Oriel:** canal binario **NKCP** (`COM2`) y puente MCP (`tools/oriel-mcp`).
 * **Vellum:** manifiestos de capacidades (`.vellum`).
 
+### Estado actual de implementación (Fase 2C)
+
+| Componente | Estado | Alcance verificado |
+|---|---|---|
+| `crates/nest-boot` (AMD-V/SVM + NPT) | **Implementado** | Limine v8, GDT/TSS/IST propios, IDT 34 gates (`0..31`+`0x40`+`0xFF`), `HOST_VMCB` preservando `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, NPT 4 niveles, Watchdog APIC calibrado con PIT Canal 2 y drenado `LAPIC IRR`, gate `make size-check < 32 KiB` |
+| `crates/molt-arena` (8 arenas ASM) | **Implementado** | `clean`, `hostile_cli`, `npf_violation`, `infinite_spin`, `hostile_clgi`, `hostile_io`, `hostile_msr`, `hostile_invd` (8/8 verificadas en QEMU/KVM) |
+| `crates/nest-core` (NKCP v1) | **Implementado** | Contrato `#![no_std]` (`NkcpHeader`, `NkcpBootInfo`, `NkcpForensicReport`, CRC-32 IEEE) con pruebas unitarias en host |
+| `tools/oriel-mcp` (Oriel offline + MCP) | **Implementado** | Decodificador CLI + servidor `FastMCP("oriel-nkcp")` sobre capturas `COM2` (9 tramas / 688 B), fixture *golden* y suite `pytest` |
+| Intel VT-x (`VMX`/`EPT`) y degradación Ring 3 | **Planificado** | Solo detección CPUID; sin backend VMCS/EPT aún |
+| `crates/cairn-store`, `nest-host`, `eft-cli`, `Husk`, `Vellum`, Oriel *live* | **Planificado (vacío)** | Carpetas reservadas para fases posteriores |
+
 ---
 
 ## 2. Reglas inviolables de ingeniería y entorno
 
 1. **Cero contaminación POSIX en el núcleo:** jamás introduzcas llamadas, rutas o abstracciones estilo Unix (`/etc`, `fork`, permisos UID/GID) dentro de `nest-core`, `nest-boot` o `cairn-store`. Toda compatibilidad heredada vive aislada en `Husk` y `eft`.
-2. **Presupuesto del *Kaishakunin*:** la sección ejecutable del monitor inmutable debe permanecer estrictamente por debajo de **32 KiB**. Verifica el tamaño tras cada cambio con `cargo +nightly size --release -p nest-boot`.
+2. **Presupuesto del *Kaishakunin*:** la sección ejecutable y constantes (`.text + .rodata`) del monitor inmutable debe permanecer estrictamente por debajo de **32 KiB**. Verifica el tamaño tras cada cambio con `make size-check` y `cargo +nightly size --release -p nest-boot`.
 3. **Respeto a `assets/` (propiedad visual del autor):** nunca modifiques ni sobrescribas archivos en `assets/brand/` o `assets/theme.toml` sin instrucción explícita. Solo consúmelos desde `build.rs` o `include_str!`.
 4. **Seguridad en la Dell:**
    * Trabaja exclusivamente dentro de `~/dev/ermine-os`.

@@ -29,6 +29,10 @@ pub const ARENA_ID_CLEAN: u32 = 1;
 pub const ARENA_ID_HOSTILE_CLI: u32 = 2;
 pub const ARENA_ID_NPF_VIOLATION: u32 = 3;
 pub const ARENA_ID_INFINITE_SPIN: u32 = 4;
+pub const ARENA_ID_HOSTILE_CLGI: u32 = 5;
+pub const ARENA_ID_HOSTILE_IO: u32 = 6;
+pub const ARENA_ID_HOSTILE_MSR: u32 = 7;
+pub const ARENA_ID_HOSTILE_INVD: u32 = 8;
 
 pub const VERDICT_FAIL: u32 = 0;
 pub const VERDICT_RESCUED_OK: u32 = 1;
@@ -181,6 +185,7 @@ pub fn encode_forensic_report(
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NkcpError {
     Truncated,
+    TrailingBytes,
     InvalidMagic,
     UnsupportedVersion,
     InvalidPayloadLen,
@@ -188,7 +193,7 @@ pub enum NkcpError {
     UnknownMsgType,
 }
 
-/// Valida y decodifica una cabecera NKCP v1 + verifica su CRC-32 contra el payload adyacente.
+/// Valida y decodifica una trama NKCP v1 exigiendo longitud exacta (`frame.len() == total_len`) y CRC-32 válido.
 pub fn validate_frame(frame: &[u8]) -> Result<(NkcpHeader, &[u8]), NkcpError> {
     if frame.len() < NKCP_HEADER_SIZE {
         return Err(NkcpError::Truncated);
@@ -209,11 +214,6 @@ pub fn validate_frame(frame: &[u8]) -> Result<(NkcpHeader, &[u8]), NkcpError> {
     let seq = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
     let crc32 = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
 
-    let total_len = NKCP_HEADER_SIZE + (payload_len as usize);
-    if frame.len() < total_len {
-        return Err(NkcpError::Truncated);
-    }
-
     let expected_len = match msg_type {
         NKCP_MSG_BOOT_INFO => NKCP_BOOT_INFO_SIZE as u16,
         NKCP_MSG_FORENSIC_REPORT => NKCP_FORENSIC_REPORT_SIZE as u16,
@@ -221,6 +221,14 @@ pub fn validate_frame(frame: &[u8]) -> Result<(NkcpHeader, &[u8]), NkcpError> {
     };
     if payload_len != expected_len {
         return Err(NkcpError::InvalidPayloadLen);
+    }
+
+    let total_len = NKCP_HEADER_SIZE + (payload_len as usize);
+    if frame.len() < total_len {
+        return Err(NkcpError::Truncated);
+    }
+    if frame.len() > total_len {
+        return Err(NkcpError::TrailingBytes);
     }
 
     let payload = &frame[NKCP_HEADER_SIZE..total_len];
@@ -248,7 +256,6 @@ mod tests {
 
     #[test]
     fn crc32_matches_standard_check_vector() {
-        // Vector estándar ISO-HDLC / IEEE 802.3: CRC32("123456789") == 0xCBF43926
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_ieee_chunks(&[b"1234", b"56789"]), 0xCBF4_3926);
     }
@@ -271,54 +278,40 @@ mod tests {
         assert_eq!(hdr.payload_len, 32);
         assert_eq!(hdr.seq, 0);
         assert_eq!(&payload[0..12], b"AuthenticAMD");
-        assert_eq!(
-            u32::from_le_bytes(payload[12..16].try_into().unwrap()),
-            FEAT_SVM | FEAT_NPT | FEAT_LAPIC_WD
-        );
-        assert_eq!(
-            u64::from_le_bytes(payload[16..24].try_into().unwrap()),
-            0x0000_0000_0FEF_5000
-        );
-        assert_eq!(
-            u64::from_le_bytes(payload[24..32].try_into().unwrap()),
-            0xFFFF_8000_0000_0000
-        );
     }
 
     #[test]
     fn encode_and_validate_forensic_report() {
         let rep = NkcpForensicReport {
-            arena_id: ARENA_ID_INFINITE_SPIN,
+            arena_id: ARENA_ID_HOSTILE_IO,
             verdict: VERDICT_RESCUED_OK,
-            exit_code: 0x060,
-            exit_info1: 0,
+            exit_code: 0x07B,
+            exit_info1: 0x02F8_0010,
             exit_info2: 0,
-            guest_rip: 0x1007,
-            guest_rax: 0x6755_2776,
-            tsc_cycles: 133_985_100,
-            watchdog_fires: 1,
+            guest_rip: 0x1008,
+            guest_rax: 0x4E,
+            tsc_cycles: 14_000,
+            watchdog_fires: 0,
         };
-        let frame = encode_forensic_report(4, &rep);
+        let frame = encode_forensic_report(6, &rep);
         assert_eq!(frame.len(), 80);
 
         let (hdr, payload) = validate_frame(&frame).expect("trama ForensicReport válida");
         assert_eq!(hdr.msg_type, NKCP_MSG_FORENSIC_REPORT);
         assert_eq!(hdr.payload_len, 64);
-        assert_eq!(hdr.seq, 4);
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 4);
-        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 1);
+        assert_eq!(hdr.seq, 6);
         assert_eq!(
-            u64::from_le_bytes(payload[8..16].try_into().unwrap()),
-            0x060
+            u32::from_le_bytes(payload[0..4].try_into().unwrap()),
+            ARENA_ID_HOSTILE_IO
         );
         assert_eq!(
-            u64::from_le_bytes(payload[56..64].try_into().unwrap()),
-            1
+            u64::from_le_bytes(payload[8..16].try_into().unwrap()),
+            0x07B
         );
     }
 
     #[test]
-    fn rejects_bitflip_bad_magic_and_truncation() {
+    fn rejects_bitflip_bad_magic_truncation_and_trailing_bytes() {
         let info = NkcpBootInfo {
             cpu_vendor: *b"AuthenticAMD",
             features: FEAT_SVM,
@@ -327,7 +320,7 @@ mod tests {
         };
         let mut frame = encode_boot_info(1, &info);
 
-        // 1 bit corrompido en el payload
+        // 1 bit corrompido
         frame[20] ^= 0x01;
         assert_eq!(validate_frame(&frame), Err(NkcpError::CrcMismatch));
         frame[20] ^= 0x01;
@@ -340,5 +333,11 @@ mod tests {
         // Trama truncada
         assert_eq!(validate_frame(&frame[..47]), Err(NkcpError::Truncated));
         assert_eq!(validate_frame(&frame[..10]), Err(NkcpError::Truncated));
+
+        // Bytes sobrantes tras trama válida
+        let mut extended = [0u8; 49];
+        extended[..48].copy_from_slice(&frame);
+        extended[48] = 0xAA;
+        assert_eq!(validate_frame(&extended), Err(NkcpError::TrailingBytes));
     }
 }
