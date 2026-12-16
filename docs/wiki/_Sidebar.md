@@ -5,4 +5,5 @@
 * [03. Protocolo Binario NKCP v1 y Puente Oriel (`COM2` + MCP)](03-protocolo-nkcp.md)
 * [04. Cairn: Almacén Ortogonal Transaccional (`cairn-store`)](04-cairn-almacen-ortogonal.md)
 * [05. Modo Simbiótico: `nest-host`, Manifiestos `.vellum` y `/dev/kvm`](05-nest-host-y-vellum.md)
+* [06. `eft-cli`, Cápsulas `.nest` v1 y Rollback COW](06-eft-y-capsulas-nest.md)
 * [Bitácora de Desarrollo (Devlog)](../devlog/)

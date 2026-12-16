@@ -219,3 +219,30 @@ def test_integration_real_nest_host_symbiotic_capture() -> None:
     assert mcp_res["status"] == "OK"
     assert mcp_res["bytes"] == 608
     assert mcp_res["frame_count"] == 8
+
+
+def test_custom_arena_id_ge_10_decodes_cleanly() -> None:
+    boot = encode_boot_info(
+        seq=0,
+        cpu_vendor=b"AuthenticAMD",
+        features=FEAT_SVM | FEAT_NPT | FEAT_KVM_SYMBIOTIC,
+        kernel_pa=0,
+        hhdm_offset=0,
+    )
+    rep = encode_forensic_report(
+        seq=1,
+        arena_id=100,
+        verdict=1,
+        exit_code=0x078,
+        exit_info1=0,
+        exit_info2=0,
+        guest_rip=0x1006,
+        guest_rax=0x4A00,
+        tsc_cycles=12_345,
+        watchdog_fires=0,
+    )
+    frames = parse_stream(boot + rep)
+    assert len(frames) == 2
+    assert frames[1]["payload"]["arena_id"] == 100
+    assert frames[1]["payload"]["arena_name"] == "custom_arena_100"
+    assert frames[1]["payload"]["verdict_name"] == "RESCUED_OK"

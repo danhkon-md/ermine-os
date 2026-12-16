@@ -10,6 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eft-cli"
+version = "0.1.0"
+dependencies = [
+ "cairn-store",
+ "nest-core",
+ "nest-host",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

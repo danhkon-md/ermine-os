@@ -811,3 +811,231 @@ fn tx_repeated_put_put_delete_put_same_object_preserves_cow_and_final_state() {
     let n2 = mounted.read_object(10, &mut out).unwrap();
     assert_eq!(&out[..n2], v3.as_slice());
 }
+
+
+#[test]
+fn rollback_restores_previous_slot_cold_remount_and_entries_slice_is_clean() {
+    let dev = FaultInjectingMemDevice::new(32);
+    let mut store = CairnStore::format(dev, 0x4341_524E_0001).unwrap();
+    assert_eq!(store.volume_id(), 0x4341_524E_0001);
+    assert_eq!(store.block_count(), 32);
+    assert_eq!(store.active_generation(), 1);
+    assert!(store.entries().is_empty());
+
+    // Gen 2: objeto multi-bloque (6000 B -> 2 bloques) + objeto 20
+    let big_v1 = vec![0x5Au8; 6000];
+    {
+        let mut tx = store.begin_tx();
+        tx.put(10, &big_v1).unwrap();
+        tx.put(20, b"gen2-state").unwrap();
+        assert_eq!(tx.commit().unwrap(), 2);
+    }
+    assert_eq!(store.entries().len(), 2);
+
+    // Gen 3: mutar objeto 10, borrar 20 y añadir 30
+    {
+        let mut tx = store.begin_tx();
+        tx.put(10, b"gen3-small").unwrap();
+        tx.delete(20).unwrap();
+        tx.put(30, b"gen3-only").unwrap();
+        assert_eq!(tx.commit().unwrap(), 3);
+    }
+    assert_eq!(store.entries().len(), 2);
+    assert!(store.entries().iter().all(|e| e.object_id == 10 || e.object_id == 30));
+
+    // Rollback monótono: Gen 3 -> Gen 4 restaurando exactamente el estado de Gen 2
+    let gen_after = store.rollback_to_previous_slot().unwrap();
+    assert_eq!(gen_after, 4);
+    assert_eq!(store.active_generation(), 4);
+    assert_eq!(store.entries().len(), 2);
+    assert!(store.entries().iter().all(|e| e.object_id == 10 || e.object_id == 20));
+
+    // Remonte frío verificando contenido completo e integridad CRC32
+    let raw_dev = store.into_device();
+    let mounted = CairnStore::mount(raw_dev).unwrap();
+    assert_eq!(mounted.recovery_status(), RecoveryStatus::Clean);
+    assert_eq!(mounted.active_generation(), 4);
+    assert_eq!(mounted.entries().len(), 2);
+    assert!(mounted.get_entry(30).is_none());
+
+    let mut out_big = vec![0u8; 6000];
+    assert_eq!(mounted.read_object(10, &mut out_big).unwrap(), 6000);
+    assert_eq!(out_big, big_v1);
+    let mut out_20 = [0u8; 32];
+    let n20 = mounted.read_object(20, &mut out_20).unwrap();
+    assert_eq!(&out_20[..n20], b"gen2-state");
+}
+
+#[test]
+fn rollback_double_oscillates_monotonically_g_g1_g2() {
+    let dev = FaultInjectingMemDevice::new(32);
+    let mut store = CairnStore::format(dev, 0x05C1_11A7).unwrap();
+
+    // Gen 2: estado A
+    {
+        let mut tx = store.begin_tx();
+        tx.put(1, b"estado-A").unwrap();
+        assert_eq!(tx.commit().unwrap(), 2);
+    }
+    // Gen 3: estado B
+    {
+        let mut tx = store.begin_tx();
+        tx.put(1, b"estado-B").unwrap();
+        assert_eq!(tx.commit().unwrap(), 3);
+    }
+
+    // Primer rollback: G=3 -> G+1=4 (restaura estado A)
+    assert_eq!(store.rollback_to_previous_slot().unwrap(), 4);
+    let mut buf = [0u8; 16];
+    let n = store.read_object(1, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"estado-A");
+
+    // Segundo rollback: G+1=4 -> G+2=5 (oscila de vuelta al estado B)
+    assert_eq!(store.rollback_to_previous_slot().unwrap(), 5);
+    let n2 = store.read_object(1, &mut buf).unwrap();
+    assert_eq!(&buf[..n2], b"estado-B");
+
+    // Verificar persistencia tras remonte frío
+    let mounted = CairnStore::mount(store.into_device()).unwrap();
+    assert_eq!(mounted.active_generation(), 5);
+    assert_eq!(mounted.recovery_status(), RecoveryStatus::Clean);
+    let n3 = mounted.read_object(1, &mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"estado-B");
+}
+
+#[test]
+fn rollback_rejected_after_format_or_when_previous_slot_or_data_corrupt() {
+    // Caso 1: justo tras format() el slot B está vacío -> RollbackUnavailable sin tocar disco
+    let dev = FaultInjectingMemDevice::new(24);
+    let mut store = CairnStore::format(dev, 0xAAAA_1111).unwrap();
+    assert_eq!(
+        store.rollback_to_previous_slot(),
+        Err(CairnError::RollbackUnavailable)
+    );
+    assert_eq!(store.active_generation(), 1);
+
+    // Preparar Gen 2 (con objeto multi-bloque) y Gen 3
+    let prev_payload = vec![0x33u8; 5000];
+    {
+        let mut tx = store.begin_tx();
+        tx.put(11, &prev_payload).unwrap();
+        assert_eq!(tx.commit().unwrap(), 2);
+    }
+    let prev_entry_lba = store.get_entry(11).unwrap().start_block as usize;
+    let prev_slot_lba = store.active_slot() as usize;
+    {
+        let mut tx = store.begin_tx();
+        tx.put(11, b"gen3-new").unwrap();
+        assert_eq!(tx.commit().unwrap(), 3);
+    }
+    let base_dev = store.into_device();
+
+    // Caso 2: 1 bit corrompido en los datos del slot anterior (segundo bloque de 5000 B) -> RollbackUnavailable
+    {
+        let mut d = base_dev.clone();
+        d.blocks[prev_entry_lba + 1][10] ^= 0x01;
+        let mut s = CairnStore::mount(d).unwrap();
+        assert_eq!(s.active_generation(), 3);
+        assert_eq!(
+            s.rollback_to_previous_slot(),
+            Err(CairnError::RollbackUnavailable)
+        );
+        // La generación activa G=3 permanece 100% intacta
+        let mut buf = [0u8; 16];
+        let n = s.read_object(11, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"gen3-new");
+    }
+
+    // Caso 3: superbloque del slot anterior corrupto -> RollbackUnavailable
+    {
+        let mut d = base_dev;
+        d.blocks[prev_slot_lba][4] ^= 0xFF;
+        let mut s = CairnStore::mount(d).unwrap();
+        assert_eq!(s.recovery_status(), RecoveryStatus::FallbackToOlderSlot);
+        assert_eq!(
+            s.rollback_to_previous_slot(),
+            Err(CairnError::RollbackUnavailable)
+        );
+        assert_eq!(s.active_generation(), 3);
+    }
+}
+
+#[test]
+fn rollback_power_loss_every_write_step_and_torn_superblock() {
+    let dev = FaultInjectingMemDevice::new(32);
+    let mut store = CairnStore::format(dev, 0xFACE_B00C).unwrap();
+    {
+        let mut tx = store.begin_tx();
+        tx.put(1, b"state-gen2").unwrap();
+        tx.put(2, b"keep-gen2").unwrap();
+        assert_eq!(tx.commit().unwrap(), 2);
+    }
+    {
+        let mut tx = store.begin_tx();
+        tx.put(1, b"state-gen3").unwrap();
+        tx.delete(2).unwrap();
+        tx.put(3, b"only-gen3").unwrap();
+        assert_eq!(tx.commit().unwrap(), 3);
+    }
+
+    let snapshot = store.into_device();
+
+    // Medir número exacto de escrituras y verificar orden de barreras (Write(idx) -> Flush -> Write(sb) -> Flush)
+    let mut probe_dev = snapshot.clone();
+    probe_dev.reset_power_and_faults();
+    let mut probe_store = CairnStore::mount(probe_dev).unwrap();
+    assert_eq!(probe_store.rollback_to_previous_slot().unwrap(), 4);
+    let ops = probe_store.device().ops.clone();
+    assert_eq!(ops.len(), 4);
+    assert!(matches!(ops[0], DeviceOp::Write(lba) if lba >= 2));
+    assert_eq!(ops[1], DeviceOp::Flush);
+    assert!(matches!(ops[2], DeviceOp::Write(lba) if lba <= 1));
+    assert_eq!(ops[3], DeviceOp::Flush);
+    let total_writes = ops.iter().filter(|op| matches!(op, DeviceOp::Write(_))).count();
+    assert_eq!(total_writes, 2);
+
+    // Corte de energía tras k = 0..=total_writes escrituras
+    for k in 0..=total_writes {
+        let mut d = snapshot.clone();
+        d.cut_power_after_writes(k);
+        let mut s = CairnStore::mount(d).unwrap();
+        let _ = s.rollback_to_previous_slot();
+
+        let mut after_power = s.into_device();
+        after_power.reset_power_and_faults();
+        let recovered = CairnStore::mount(after_power).expect("mount siempre debe recuperar G o G+1");
+        let mut buf = [0u8; 32];
+        match recovered.active_generation() {
+            3 => {
+                let n1 = recovered.read_object(1, &mut buf).unwrap();
+                assert_eq!(&buf[..n1], b"state-gen3");
+                assert!(recovered.get_entry(2).is_none());
+                let n3 = recovered.read_object(3, &mut buf).unwrap();
+                assert_eq!(&buf[..n3], b"only-gen3");
+            }
+            4 => {
+                let n1 = recovered.read_object(1, &mut buf).unwrap();
+                assert_eq!(&buf[..n1], b"state-gen2");
+                let n2 = recovered.read_object(2, &mut buf).unwrap();
+                assert_eq!(&buf[..n2], b"keep-gen2");
+                assert!(recovered.get_entry(3).is_none());
+            }
+            other => panic!("generación inesperada tras corte de energía en rollback: {other}"),
+        }
+    }
+
+    // Torn write (32 bytes: corta los 64 B del superbloque dejando crc32 desfasado, write_index = 1)
+    let mut torn_dev = snapshot;
+    torn_dev.inject_torn_write(1, 32);
+    let mut torn_store = CairnStore::mount(torn_dev).unwrap();
+    assert_eq!(torn_store.rollback_to_previous_slot(), Err(CairnError::IoError));
+
+    let mut after_torn = torn_store.into_device();
+    after_torn.reset_power_and_faults();
+    let recovered = CairnStore::mount(after_torn).unwrap();
+    assert_eq!(recovered.recovery_status(), RecoveryStatus::FallbackToOlderSlot);
+    assert_eq!(recovered.active_generation(), 3);
+    let mut buf = [0u8; 32];
+    let n1 = recovered.read_object(1, &mut buf).unwrap();
+    assert_eq!(&buf[..n1], b"state-gen3");
+}

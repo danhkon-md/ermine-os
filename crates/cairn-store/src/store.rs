@@ -1,6 +1,6 @@
 //! Motor transaccional ortogonal Copy-On-Write (shadow paging + doble superbloque A/B + doble barrera flush).
 
-use nest_core::crc32_ieee;
+use nest_core::{crc32_ieee, crc32_ieee_finalize, crc32_ieee_update, CRC32_IEEE_INIT};
 
 use crate::format::{
     is_all_zero, CairnEntry, CairnError, CairnIndexBlock, CairnSuperblock, RecoveryStatus,
@@ -289,7 +289,17 @@ impl<D: BlockDevice> CairnStore<D> {
     }
 
     #[inline]
+    pub fn volume_id(&self) -> u64 {
+        self.superblock.volume_id
+    }
+
+    #[inline]
     pub fn generation(&self) -> u64 {
+        self.superblock.generation
+    }
+
+    #[inline]
+    pub fn active_generation(&self) -> u64 {
         self.superblock.generation
     }
 
@@ -299,8 +309,21 @@ impl<D: BlockDevice> CairnStore<D> {
     }
 
     #[inline]
+    pub fn block_count(&self) -> u32 {
+        self.superblock.total_blocks
+    }
+
+    #[inline]
     pub fn entry_count(&self) -> usize {
         self.index.header.entry_count as usize
+    }
+
+    /// Devuelve exclusivamente el slice validado de entradas activas (`..entry_count`),
+    /// jamás ranuras vacías ni entradas eliminadas.
+    #[inline]
+    pub fn entries(&self) -> &[CairnEntry] {
+        let count = self.entry_count();
+        &self.index.entries[..count]
     }
 
     #[inline]
@@ -396,6 +419,136 @@ impl<D: BlockDevice> CairnStore<D> {
             allocated: bitmap,
             shadow_root_block,
         }
+    }
+
+    /// Verifica en streaming de 4 KiB (cero `alloc`, `#![no_std]`) el `data_crc32` de una entrada.
+    fn verify_entry_data_crc(&self, entry: &CairnEntry) -> Result<(), CairnError> {
+        if entry.byte_len == 0 {
+            if entry.data_crc32 != crc32_ieee(&[]) {
+                return Err(CairnError::DataCorrupted);
+            }
+            return Ok(());
+        }
+
+        let mut block_buf = [0u8; BLOCK_SIZE];
+        let mut remaining = entry.byte_len;
+        let mut state = CRC32_IEEE_INIT;
+
+        for blk_idx in 0..entry.block_count {
+            let lba = entry
+                .start_block
+                .checked_add(blk_idx)
+                .ok_or(CairnError::CorruptVolume)?;
+            self.device.read_block(lba, &mut block_buf)?;
+            let take = remaining.min(BLOCK_SIZE as u64) as usize;
+            state = crc32_ieee_update(state, &block_buf[..take]);
+            remaining -= take as u64;
+        }
+
+        if remaining != 0 || crc32_ieee_finalize(state) != entry.data_crc32 {
+            return Err(CairnError::DataCorrupted);
+        }
+        Ok(())
+    }
+
+    /// Rollback COW monótono (`G -> G+1`) al slot A/B inactivo (1 paso hacia atrás).
+    ///
+    /// * Valida por completo el slot inactivo (`G_prev < G`, mismo `volume_id`/`total_blocks`,
+    ///   superbloque + índice + `data_crc32` de todos sus objetos en streaming de 4 KiB).
+    /// * Protege los bloques vivos tanto de `G` como de `G_prev` al reservar el bloque índice shadow.
+    /// * Aplica doble barrera de `flush()`: índice shadow (`G+1`) -> flush -> superbloque alterno -> flush.
+    /// * Nota: Cairn A/B conserva una única generación previa; repetir `rollback_to_previous_slot()`
+    ///   oscila de forma determinista entre ambos estados incrementando `generation` (`G -> G+1 -> G+2`).
+    pub fn rollback_to_previous_slot(&mut self) -> Result<u64, CairnError> {
+        let prev_slot: u16 = if self.superblock.slot == 0 { 1 } else { 0 };
+        let prev_slot_lba: u32 = prev_slot as u32;
+
+        let (prev_sb, prev_idx) = match validate_candidate(&self.device, prev_slot_lba, prev_slot)? {
+            SlotProbe::Valid(sb, idx) => (sb, idx),
+            SlotProbe::Empty | SlotProbe::Corrupt => return Err(CairnError::RollbackUnavailable),
+        };
+
+        if prev_sb.volume_id != self.superblock.volume_id
+            || prev_sb.total_blocks != self.superblock.total_blocks
+            || prev_sb.generation >= self.superblock.generation
+        {
+            return Err(CairnError::RollbackUnavailable);
+        }
+
+        let prev_count = prev_idx.header.entry_count as usize;
+        for entry in &prev_idx.entries[..prev_count] {
+            if self.verify_entry_data_crc(entry).is_err() {
+                return Err(CairnError::RollbackUnavailable);
+            }
+        }
+
+        // Proteger 0, 1, generación activa G y generación objetivo G_prev
+        let mut bitmap = BlockBitmap::empty();
+        bitmap.set_used(SLOT_A_LBA);
+        bitmap.set_used(SLOT_B_LBA);
+        bitmap.set_used(self.superblock.root_block);
+        let active_count = self.index.header.entry_count as usize;
+        for entry in &self.index.entries[..active_count] {
+            for b in entry.start_block..entry.start_block + entry.block_count {
+                bitmap.set_used(b);
+            }
+        }
+        bitmap.set_used(prev_sb.root_block);
+        for entry in &prev_idx.entries[..prev_count] {
+            for b in entry.start_block..entry.start_block + entry.block_count {
+                bitmap.set_used(b);
+            }
+        }
+
+        let shadow_root_block = bitmap
+            .alloc_contiguous(1, self.superblock.total_blocks)
+            .ok_or(CairnError::NoSpace)?;
+
+        let new_gen = self
+            .superblock
+            .generation
+            .checked_add(1)
+            .ok_or(CairnError::GenerationOverflow)?;
+
+        // 1. Escribir copia del CairnIndexBlock de G_prev con generation = G + 1
+        let mut new_idx = prev_idx;
+        new_idx.header.generation = new_gen;
+        new_idx.header.volume_id = self.superblock.volume_id;
+        new_idx.header.reserved = [0u8; 36];
+        let mut idx_buf = [0u8; BLOCK_SIZE];
+        new_idx.encode_block(&mut idx_buf);
+        self.device.write_block(shadow_root_block, &idx_buf)?;
+
+        // 2. Barrera 1
+        self.device.flush()?;
+
+        // 3. Escribir superbloque G + 1 en el slot alterno (G permanece intacto en el otro slot)
+        let mut new_sb = CairnSuperblock {
+            magic: SUPERBLOCK_MAGIC,
+            version: SUPERBLOCK_VERSION,
+            slot: prev_slot,
+            generation: new_gen,
+            total_blocks: self.superblock.total_blocks,
+            root_block: shadow_root_block,
+            entry_count: new_idx.header.entry_count as u32,
+            flags: 0,
+            volume_id: self.superblock.volume_id,
+            root_crc32: new_idx.header.crc32,
+            reserved: [0u8; 16],
+            crc32: 0,
+        };
+        let mut sb_buf = [0u8; BLOCK_SIZE];
+        new_sb.encode_block(&mut sb_buf);
+        self.device.write_block(prev_slot_lba, &sb_buf)?;
+
+        // 4. Barrera 2
+        self.device.flush()?;
+
+        self.superblock = new_sb;
+        self.index = new_idx;
+        self.recovery_status = RecoveryStatus::Clean;
+
+        Ok(new_gen)
     }
 }
 

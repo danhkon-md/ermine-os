@@ -1,0 +1,14 @@
+[package]
+name = "eft-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "eft"
+path = "src/main.rs"
+
+# Sin dependencias externas directas en este crate (hereda `libc` transitivamente vía `nest-host`).
+[dependencies]
+nest-core = { path = "../nest-core" }
+cairn-store = { path = "../cairn-store" }
+nest-host = { path = "../nest-host" }

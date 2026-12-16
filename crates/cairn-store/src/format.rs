@@ -34,6 +34,7 @@ pub enum CairnError {
     DataCorrupted,
     ObjectTooLarge,
     GenerationOverflow,
+    RollbackUnavailable,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

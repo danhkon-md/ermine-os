@@ -93,16 +93,30 @@ Todos los tamaños y offsets están verificados en compilación mediante `const`
   - **`RecoveryStatus::Clean`:** aplica cuando ambos slots son válidos con el **mismo `volume_id`** y **generaciones distintas** (se selecciona la mayor `generation`), o cuando un slot es válido y el otro está completamente en ceros tras `format()`.
   - **`RecoveryStatus::FallbackToOlderSlot`:** aplica cuando un slot es válido y el otro contiene bytes corruptos o desgarrados (*torn write*).
   - **`Err(CairnError::CorruptVolume)`:** aplica si ningún slot es válido, si ambos slots válidos presentan **`volume_id` distinto** (`sa.volume_id != sb.volume_id`), o si ambos slots válidos presentan **empate de generación** (`sa.generation == sb.generation`, estado ambiguo imposible bajo alternancia A/B normal).
-- **Política uniforme en `read_object()`:** siempre se valida `data_crc32` antes de devolver éxito (incluidos objetos vacíos con `byte_len == 0`). Ante cualquier discrepancia, se ejecuta `out_buf.fill(0)` y se devuelve `Err(CairnError::DataCorrupted)`.
+- **Inspección de solo lectura y política uniforme en `read_object()`:**
+  - `CairnStore::entries(&self) -> &[CairnEntry]` devuelve exclusivamente el slice validado de entradas activas (`..entry_count`), nunca ranuras vacías ni entradas eliminadas.
+  - `read_object()` siempre valida `data_crc32` antes de devolver éxito (incluidos objetos vacíos con `byte_len == 0`). Ante cualquier discrepancia, ejecuta `out_buf.fill(0)` y devuelve `Err(CairnError::DataCorrupted)`.
 
 ---
 
-## 4. Verificación (`Fase 3A`)
+## 4. Rollback COW monótono A/B de 1 paso (`rollback_to_previous_slot`, Fase 4A)
+
+`CairnStore::rollback_to_previous_slot(&mut self) -> Result<u64, CairnError>` permite revertir un volumen al estado inmediatamente anterior sin perder seguridad ante apagones:
+
+1. **Validación íntegra antes de escribir:** valida el slot inactivo (`G_prev < G`, mismo `volume_id`/`total_blocks`, superbloque + bloque índice) y verifica el `data_crc32` de **todos** los objetos activos de `G_prev` en *streaming* de 4 KiB (`nest_core::crc32_ieee_update`, cero `alloc`). Si el slot anterior está vacío (p. ej. tras `format()`), corrupto o con datos dañados, falla con `CairnError::RollbackUnavailable` sin modificar el disco.
+2. **Protección dual de bloques:** bloquea en el bitmap `0`, `1`, todos los bloques vivos de `G` **y** todos los bloques vivos de `G_prev`, reservando un bloque *shadow* libre para el nuevo índice.
+3. **Transición atómica `G → G + 1`:** escribe una copia del índice de `G_prev` con `generation = G + 1` en el bloque *shadow* → **Barrera 1 (`flush()`)** → escribe el nuevo superbloque `G + 1` en el slot alterno (`flags = 0`, dejando intacta la generación `G` en el otro slot) → **Barrera 2 (`flush()`)**.
+
+> **Límite honesto del diseño A/B (1 paso):** Cairn v1 conserva únicamente **una** generación previa (no mantiene un historial multi-versión ilimitado). Ejecutar `rollback_to_previous_slot()` dos veces consecutivas oscila de forma determinista entre ambos estados incrementando monotónicamente la generación (`G → G+1 → G+2`).
+
+---
+
+## 5. Verificación (`Fases 3A + 4A`)
 
 ```bash
 cargo test -p cairn-store --target x86_64-unknown-linux-gnu
 cargo +nightly check -p cairn-store --target x86_64-unknown-none
 ```
 
-- **16/16 pruebas en verde:** orden de barreras en `format`/`commit`, corte de energía en cada paso `k = 0..total_writes`, *torn writes* de 32 B y 512 B en superbloque e índice, bitflip silencioso en datos y en objeto vacío (`out_buf.fill(0)`), rechazo de `flags != 0` en superbloque y entradas, rechazo de entradas inactivas sucias, rechazo de `volume_id` distinto y empate de generación, rechazo de `object_id` duplicado y extents solapados (entre sí y con `root_block`), secuencia `put→put→delete→put` sobre el mismo objeto preservando COW, reciclaje seguro tras 60 commits en 128 KiB, `NoSpace`/`IndexFull`/`abort` y dispositivo truncado.
+- **20/20 pruebas en verde:** orden de barreras en `format`/`commit`/`rollback`, corte de energía en cada paso `k = 0..=total_writes` (tanto en `commit` como en `rollback`), *torn writes* de 32 B y 512 B en superbloque e índice, doble rollback oscilante (`G → G+1 → G+2`), rechazo de rollback tras `format()` o con slot/datos previos corruptos, bitflip silencioso en datos y en objeto vacío (`out_buf.fill(0)`), rechazo de `flags != 0`, entradas inactivas sucias, `volume_id` distinto, empate de generación, `object_id` duplicado y extents solapados, secuencia `put→put→delete→put` preservando COW, reciclaje seguro tras 60 commits en 128 KiB, `NoSpace`/`IndexFull`/`abort` y dispositivo truncado.
 - **Compilación bare-metal `#![no_std]` (`x86_64-unknown-none`) verificada sin advertencias ni `unsafe`.**

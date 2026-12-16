@@ -104,20 +104,37 @@ const _: () = {
     assert!(offset_of!(NkcpForensicReport, watchdog_fires) == 0x38);
 };
 
+/// Estado inicial pre-invertido para cálculo incremental CRC-32/ISO-HDLC IEEE (`0xFFFF_FFFF`).
+/// Convención explícita streaming: iniciar con `CRC32_IEEE_INIT`, acumular bloques con
+/// `crc32_ieee_update(state, chunk)` y finalizar con `crc32_ieee_finalize(state)` (`!state`).
+pub const CRC32_IEEE_INIT: u32 = 0xFFFF_FFFF;
+
+/// Actualiza el estado interno pre-invertido del CRC-32 IEEE (sin tabla gigante).
+pub fn crc32_ieee_update(mut state: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        state ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (state & 1).wrapping_neg();
+            state = (state >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    state
+}
+
+/// Finaliza el estado interno del CRC-32 IEEE aplicando la inversión final (`!state`).
+#[inline]
+pub const fn crc32_ieee_finalize(state: u32) -> u32 {
+    !state
+}
+
 /// CRC-32/ISO-HDLC IEEE (polinomio reflejado `0xEDB8_8320`) bit a bit sin tabla
 /// para preservar el presupuesto de 32 KiB del Kaishakunin. Compatible bit a bit con `zlib.crc32`.
 pub fn crc32_ieee_chunks(chunks: &[&[u8]]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut state = CRC32_IEEE_INIT;
     for chunk in chunks {
-        for &byte in *chunk {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
+        state = crc32_ieee_update(state, chunk);
     }
-    !crc
+    crc32_ieee_finalize(state)
 }
 
 #[inline]
@@ -260,6 +277,23 @@ mod tests {
     fn crc32_matches_standard_check_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32_ieee_chunks(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc32_streaming_4k_blocks_matches_single_pass() {
+        let mut data = [0u8; 10_000];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(73) ^ (i >> 3)) & 0xFF) as u8;
+        }
+        let single = crc32_ieee(&data);
+
+        let mut state = CRC32_IEEE_INIT;
+        for chunk in data.chunks(4096) {
+            state = crc32_ieee_update(state, chunk);
+        }
+        let streamed = crc32_ieee_finalize(state);
+
+        assert_eq!(streamed, single);
     }
 
     #[test]

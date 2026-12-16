@@ -218,7 +218,11 @@ def parse_stream(data: bytes, *, check_sequence: bool = True) -> list[dict[str, 
             ) = FORENSIC_REPORT_STRUCT.unpack(payload_raw)
             body = {
                 "arena_id": arena_id,
-                "arena_name": ARENA_NAMES.get(arena_id, f"unknown_{arena_id}"),
+                "arena_name": (
+                    ARENA_NAMES[arena_id]
+                    if arena_id in ARENA_NAMES
+                    else (f"custom_arena_{arena_id}" if arena_id >= 10 else f"unknown_{arena_id}")
+                ),
                 "verdict": verdict,
                 "verdict_name": VERDICT_NAMES.get(verdict, f"UNKNOWN_{verdict}"),
                 "exit_code": exit_code,

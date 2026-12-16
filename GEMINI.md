@@ -24,18 +24,19 @@ Usa siempre los nombres oficiales en código, commits y documentación:
 * **Oriel:** canal binario **NKCP** (`COM2`) y puente MCP (`tools/oriel-mcp`).
 * **Vellum:** manifiestos de capacidades (`.vellum`).
 
-### Estado actual de implementación (Fase 3B)
+### Estado actual de implementación (Fase 4A)
 
 | Componente | Estado | Alcance verificado |
 |---|---|---|
 | `crates/nest-boot` (AMD-V/SVM + NPT) | **Implementado** | Limine v8, GDT/TSS/IST propios, IDT 34 gates (`0..31`+`0x40`+`0xFF`), `HOST_VMCB` preservando `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, NPT 4 niveles, Watchdog APIC calibrado con PIT Canal 2 y drenado `LAPIC IRR`, gate `make size-check < 32 KiB` (`16 607 B`) |
 | `crates/molt-arena` (9 arenas ASM) | **Implementado** | 8 arenas bare-metal verificadas en QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) para salida cooperativa en `/dev/kvm` |
-| `crates/nest-core` (NKCP v1) | **Implementado** | Contrato `#![no_std]` (`NkcpHeader`, `NkcpBootInfo` con `FEAT_KVM_SYMBIOTIC`, `NkcpForensicReport`, CRC-32 IEEE) con pruebas unitarias en host |
-| `crates/cairn-store` (Cairn v1) | **Implementado** | Motor ortogonal `#![no_std]` + `#![forbid(unsafe_code)]` con *shadow paging*, doble superbloque A/B, doble barrera `flush()`, 16 pruebas de *power-loss testing* y backend real en disco (`FileBlockDevice`) activo en `nest-host` |
-| `crates/nest-host` + `capsules/*.vellum` | **Implementado (Fase 3B)** | Modo Simbiótico Linux sobre `/dev/kvm` con Watchdog `SIGUSR1`/`KVM_SET_SIGNAL_MASK`, `KVM_X86_SET_MSR_FILTER`, parser estricto `.vellum` v1 (`#![forbid(unsafe_code)]`), persistencia + remontaje frío en `target/cairn-host.img` y emisión `NKCP v1` (8 tramas / 608 B) |
-| `tools/oriel-mcp` (Oriel offline + MCP) | **Implementado** | Decodificador CLI + servidor `FastMCP("oriel-nkcp")` sobre capturas `COM2` (688 B) y `nest-host` (608 B), fixture *golden* y suite `pytest` (7/7) |
+| `crates/nest-core` (NKCP v1 + CRC-32) | **Implementado** | Contrato `#![no_std]` (`NkcpHeader`, `NkcpBootInfo` con `FEAT_KVM_SYMBIOTIC`, `NkcpForensicReport`, CRC-32 IEEE y *streaming* 4 KiB) con pruebas unitarias en host (5/5) |
+| `crates/cairn-store` (Cairn v1 + Rollback) | **Implementado** | Motor ortogonal `#![no_std]` + `#![forbid(unsafe_code)]` con *shadow paging*, doble superbloque A/B, doble barrera `flush()`, rollback monótono de 1 paso `rollback_to_previous_slot()` (`G → G+1`), 20 pruebas de *power-loss testing* y backend real en disco (`FileBlockDevice`) |
+| `crates/nest-host` + `capsules/*.vellum` | **Implementado** | Modo Simbiótico Linux sobre `/dev/kvm` con Watchdog `SIGUSR1`/`KVM_SET_SIGNAL_MASK`, `KVM_X86_SET_MSR_FILTER`, parser estricto `.vellum` v1, ejecución de payloads arbitrarios (`run_capsule_payload`), persistencia en `target/cairn-host.img` y emisión `NKCP v1` (9/9 tests) |
+| `crates/eft-cli` (`eft` + `.nest` v1) | **Implementado (Fase 4A)** | `#![forbid(unsafe_code)]`, subcomandos `pack`, `verify`, `inspect`, `run`, `cairn init/inspect/rollback`, formato `.nest` v1 (cabecera 64 B, anti-DoS `16 842 816 B`, CRC-32 no criptográfico), guardas `--force`, `--json`, códigos `0/2/3/4/5` y exportación `NKCP v1` de 128 B |
+| `tools/oriel-mcp` (Oriel offline + MCP) | **Implementado** | Decodificador CLI + servidor `FastMCP("oriel-nkcp")` sobre capturas `COM2` (688 B), `nest-host` (608 B), `eft run` (128 B) y `arena_id >= 10`, fixture *golden* y suite `pytest` (8/8) |
 | Intel VT-x (`VMX`/`EPT`) y degradación Ring 3 | **Planificado** | Solo detección CPUID; sin backend VMCS/EPT aún |
-| `crates/eft-cli`, `Husk`, `Aerie`, driver bare-metal `virtio-blk`, Oriel *live* | **Planificado (vacío)** | Reservados para Fase 4 y posteriores |
+| `Husk`, `Aerie`, driver bare-metal `virtio-blk`, Oriel *live* | **Planificado (vacío)** | Reservados para Fase 4B y posteriores |
 
 ---
 

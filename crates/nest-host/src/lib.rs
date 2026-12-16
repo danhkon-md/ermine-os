@@ -18,12 +18,16 @@ use nest_core::{
 
 use crate::cairn_backend::FileBlockDevice;
 use crate::kvm::{
-    run_arena_kvm, HostCpuInfo, KvmForensicOutcome, EXIT_HLT, EXIT_INTR, EXIT_IOIO, EXIT_MSR,
-    EXIT_NPF, EXIT_SHUTDOWN,
+    run_arena_kvm, HostCpuInfo, KvmError, KvmForensicOutcome, EXIT_HLT, EXIT_INTR, EXIT_IOIO,
+    EXIT_MSR, EXIT_NPF, EXIT_SHUTDOWN,
 };
 use crate::vellum::{CairnAccess, VellumManifest};
 
 /// Volumen Cairn por defecto en Modo Simbiótico: 64 bloques de 4 KiB = 256 KiB.
+/// Bandera POSIX `O_NONBLOCK` exportada para aperturas no bloqueantes (evita bloqueo en FIFOs
+/// sin escritor antes de comprobar `metadata.is_file()`, sin añadir `libc` directo a `eft-cli`).
+pub const OS_O_NONBLOCK: i32 = libc::O_NONBLOCK;
+
 pub const DEFAULT_CAIRN_BLOCKS: u32 = 64;
 /// Identificador de volumen para Modo Simbiótico (`"ERMINE3B"` en ASCII big-endian).
 pub const SYMBIOTIC_VOLUME_ID: u64 = 0x4552_4D49_4E45_3342;
@@ -100,6 +104,125 @@ pub fn resolve_arena(name: &str) -> Option<ArenaBinary> {
         }),
         _ => None,
     }
+}
+
+/// Rango reservado para las 9 arenas oficiales de `crates/molt-arena/` (`1..=9`).
+/// Los identificadores `>= 10` están habilitados para payloads personalizados `.nest`.
+pub const OFFICIAL_ARENA_MAX_ID: u32 = 9;
+
+/// Devuelve el nombre oficial de arena correspondiente a un `arena_id` en `1..=9`.
+pub fn official_arena_name(arena_id: u32) -> Option<&'static str> {
+    match arena_id {
+        ARENA_ID_CLEAN => Some("arena_clean"),
+        ARENA_ID_HOSTILE_CLI => Some("arena_hostile_cli"),
+        ARENA_ID_NPF_VIOLATION => Some("arena_npf_violation"),
+        ARENA_ID_INFINITE_SPIN => Some("arena_infinite_spin"),
+        ARENA_ID_HOSTILE_CLGI => Some("arena_hostile_clgi"),
+        ARENA_ID_HOSTILE_IO => Some("arena_hostile_io"),
+        ARENA_ID_HOSTILE_MSR => Some("arena_hostile_msr"),
+        ARENA_ID_HOSTILE_INVD => Some("arena_hostile_invd"),
+        ARENA_ID_SYMBIOTIC_CLEAN => Some("arena_symbiotic_clean"),
+        _ => None,
+    }
+}
+
+/// Devuelve el `arena_id` oficial (`1..=9`) si `name` corresponde a una arena oficial.
+pub fn official_arena_id(name: &str) -> Option<u32> {
+    resolve_arena(name).map(|a| a.id)
+}
+
+/// Regla exacta de veredicto para payloads personalizados (`arena_id >= 10`) en `/dev/kvm`:
+///
+/// * `VERDICT_RESCUED_OK (1)` ÚNICAMENTE para cortes deterministas de contención conformes a `.vellum`:
+///   1. `EXIT_HLT (0x078)` — parada cooperativa del huésped.
+///   2. `EXIT_NPF (0x400)` — violación de frontera de memoria capturada vía `KVM_EXIT_MMIO`.
+///   3. `EXIT_INTR (0x060)` con `watchdog_fires >= 1` — corte preemptivo genuino del Watchdog `SIGUSR1`.
+///   4. `EXIT_SHUTDOWN (0x07F)` — Triple Fault del huésped contenido por KVM.
+///   5. `EXIT_IOIO (0x07B)` con `!manifest.allow_io` — acceso de puerto E/S denegado.
+///   6. `EXIT_MSR (0x07C)` con `!manifest.allow_msr` — acceso MSR bloqueado por `KVM_X86_SET_MSR_FILTER`.
+/// * `VERDICT_FAIL (0)` para cualquier otra salida (p. ej. `EXIT_INTR` con `watchdog_fires == 0`,
+///   `EXIT_IOIO` con `allow_io == true`, `EXIT_MSR` con `allow_msr == true`, o códigos internos/desconocidos).
+pub fn evaluate_custom_verdict(manifest: &VellumManifest, out: &KvmForensicOutcome) -> u32 {
+    let ok = match out.exit_code {
+        EXIT_HLT => true,
+        EXIT_NPF => true,
+        EXIT_INTR => out.watchdog_fires >= 1,
+        EXIT_SHUTDOWN => true,
+        EXIT_IOIO => !manifest.allow_io,
+        EXIT_MSR => !manifest.allow_msr,
+        _ => false,
+    };
+    if ok {
+        VERDICT_RESCUED_OK
+    } else {
+        VERDICT_FAIL
+    }
+}
+
+/// Resultado completo de ejecutar un payload arbitrario desempaquetado (`.nest`) bajo `/dev/kvm`.
+#[derive(Clone, Debug)]
+pub struct CapsuleExecution {
+    pub cpu: HostCpuInfo,
+    pub arena_id: u32,
+    pub outcome: KvmForensicOutcome,
+    pub verdict: u32,
+    pub boot_frame: [u8; NKCP_BOOT_INFO_FRAME_SIZE],
+    pub report_frame: [u8; NKCP_FORENSIC_REPORT_FRAME_SIZE],
+}
+
+/// Ejecuta un manifiesto `.vellum` con un payload binario arbitrario `&[u8]` sobre `/dev/kvm`,
+/// aplicando todas las guardas de `run_arena_kvm` y generando las tramas `NKCP v1` (48 B + 80 B = 128 B).
+pub fn run_capsule_payload(
+    manifest: &VellumManifest,
+    arena_id: u32,
+    payload: &[u8],
+) -> Result<CapsuleExecution, KvmError> {
+    // Arenas exclusivas de bare-metal AMD-V: KVM absorbe `vmmcall` y emula `invd` como no-op.
+    // Rechazarlas explícitamente antes de abrir `/dev/kvm`.
+    if arena_id == ARENA_ID_CLEAN || arena_id == ARENA_ID_HOSTILE_INVD {
+        return Err(KvmError::UnsupportedCapability("bare_metal_only_arena"));
+    }
+
+    let cpu = HostCpuInfo::detect();
+    let outcome = run_arena_kvm(manifest, payload)?;
+    let verdict = if arena_id <= OFFICIAL_ARENA_MAX_ID {
+        evaluate_verdict(manifest, &outcome)
+    } else {
+        evaluate_custom_verdict(manifest, &outcome)
+    };
+
+    let boot_frame = encode_boot_info(
+        0,
+        &NkcpBootInfo {
+            cpu_vendor: cpu.vendor,
+            features: cpu.features,
+            kernel_pa: 0,
+            hhdm_offset: 0,
+        },
+    );
+    let report_frame = encode_forensic_report(
+        1,
+        &NkcpForensicReport {
+            arena_id,
+            verdict,
+            exit_code: outcome.exit_code,
+            exit_info1: outcome.exit_info1,
+            exit_info2: outcome.exit_info2,
+            guest_rip: outcome.guest_rip,
+            guest_rax: outcome.guest_rax,
+            tsc_cycles: outcome.tsc_cycles,
+            watchdog_fires: outcome.watchdog_fires,
+        },
+    );
+
+    Ok(CapsuleExecution {
+        cpu,
+        arena_id,
+        outcome,
+        verdict,
+        boot_frame,
+        report_frame,
+    })
 }
 
 /// Evalúa estrictamente si el corte KVM cumplió el contrato de contención esperado para la arena.
@@ -705,5 +828,127 @@ cairn_object_id = 42
 
         let _ = fs::remove_file(&cairn_img);
         let _ = fs::remove_file(&oriel_bin);
+    }
+
+    #[test]
+    fn custom_verdict_covers_every_ok_and_fail_class() {
+        let base_manifest = VellumManifest {
+            version: 1,
+            name: "custom_cap".to_string(),
+            arena: "my_custom_arena".to_string(),
+            max_mem_bytes: 4096,
+            timeout_ms: 50,
+            allow_io: false,
+            allow_msr: false,
+            cairn_access: CairnAccess::None,
+            cairn_object_id: 0,
+        };
+        let mk = |exit_code: u64, wd: u64| KvmForensicOutcome {
+            kvm_exit_reason: 0,
+            exit_code,
+            exit_info1: 0,
+            exit_info2: 0,
+            guest_rip: 0x1000,
+            guest_rax: 0,
+            tsc_cycles: 1000,
+            watchdog_fires: wd,
+        };
+
+        // 6 clases válidas -> VERDICT_RESCUED_OK
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_HLT, 0)), VERDICT_RESCUED_OK);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_NPF, 0)), VERDICT_RESCUED_OK);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_INTR, 1)), VERDICT_RESCUED_OK);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_SHUTDOWN, 0)), VERDICT_RESCUED_OK);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_IOIO, 0)), VERDICT_RESCUED_OK);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_MSR, 0)), VERDICT_RESCUED_OK);
+
+        // Clases inválidas -> VERDICT_FAIL
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(EXIT_INTR, 0)), VERDICT_FAIL);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(17, 0)), VERDICT_FAIL);
+        assert_eq!(evaluate_custom_verdict(&base_manifest, &mk(0xDEAD, 0)), VERDICT_FAIL);
+
+        let mut io_allowed = base_manifest.clone();
+        io_allowed.allow_io = true;
+        assert_eq!(evaluate_custom_verdict(&io_allowed, &mk(EXIT_IOIO, 0)), VERDICT_FAIL);
+
+        let mut msr_allowed = base_manifest;
+        msr_allowed.allow_msr = true;
+        assert_eq!(evaluate_custom_verdict(&msr_allowed, &mk(EXIT_MSR, 0)), VERDICT_FAIL);
+    }
+
+    #[test]
+    fn run_capsule_payload_executes_custom_arena_id_ge_10_on_kvm() {
+        // mov eax, 0x0000_4A00; hlt
+        const CUSTOM_BIN: &[u8] = &[0xB8, 0x00, 0x4A, 0x00, 0x00, 0xF4];
+        let manifest = VellumManifest {
+            version: 1,
+            name: "custom_42".to_string(),
+            arena: "custom_demo".to_string(),
+            max_mem_bytes: 4096,
+            timeout_ms: 50,
+            allow_io: false,
+            allow_msr: false,
+            cairn_access: CairnAccess::None,
+            cairn_object_id: 0,
+        };
+        let exec = run_capsule_payload(&manifest, 42, CUSTOM_BIN)
+            .expect("payload custom debe ejecutarse en /dev/kvm");
+        assert_eq!(exec.arena_id, 42);
+        assert_eq!(exec.verdict, VERDICT_RESCUED_OK);
+        assert_eq!(exec.outcome.exit_code, EXIT_HLT);
+        assert_eq!(exec.outcome.guest_rax, 0x4A00);
+        assert_eq!(exec.boot_frame.len(), 48);
+        assert_eq!(exec.report_frame.len(), 80);
+    }
+
+    #[test]
+    fn run_capsule_payload_rejects_bare_metal_only_ids_1_and_8() {
+        let mk = |name: &str, arena: &str| VellumManifest {
+            version: 1,
+            name: name.to_string(),
+            arena: arena.to_string(),
+            max_mem_bytes: 4096,
+            timeout_ms: 50,
+            allow_io: false,
+            allow_msr: false,
+            cairn_access: CairnAccess::None,
+            cairn_object_id: 0,
+        };
+
+        let m_clean = mk("bm_clean", "arena_clean");
+        let err1 = run_capsule_payload(&m_clean, ARENA_ID_CLEAN, ARENA_CLEAN).unwrap_err();
+        assert_eq!(err1, KvmError::UnsupportedCapability("bare_metal_only_arena"));
+
+        let m_invd = mk("bm_invd", "arena_hostile_invd");
+        let err8 =
+            run_capsule_payload(&m_invd, ARENA_ID_HOSTILE_INVD, ARENA_HOSTILE_INVD).unwrap_err();
+        assert_eq!(err8, KvmError::UnsupportedCapability("bare_metal_only_arena"));
+    }
+
+    #[test]
+    fn file_block_device_create_new_is_atomic_and_preserves_existing_file() {
+        use crate::cairn_backend::CairnBackendError;
+
+        let p_existing = unique_tmp_path("create_new_existing.img");
+        let sentinel = b"DO-NOT-TRUNCATE-OR-MODIFY-SENTINEL";
+        fs::write(&p_existing, sentinel).unwrap();
+
+        assert_eq!(
+            FileBlockDevice::create_new(&p_existing, 16).err(),
+            Some(CairnBackendError::AlreadyExists)
+        );
+        // El archivo existente debe seguir bit a bit intacto y sin truncarse
+        assert_eq!(fs::read(&p_existing).unwrap(), sentinel);
+        let _ = fs::remove_file(&p_existing);
+
+        // En una ruta nueva, create_new crea el dispositivo sobre el mismo descriptor File
+        let p_fresh = unique_tmp_path("create_new_fresh.img");
+        {
+            let dev = FileBlockDevice::create_new(&p_fresh, 16).unwrap();
+            let store = CairnStore::format(dev, 0x1234_5678).unwrap();
+            assert_eq!(store.active_generation(), 1);
+        }
+        assert_eq!(fs::metadata(&p_fresh).unwrap().len(), 16 * 4096);
+        let _ = fs::remove_file(&p_fresh);
     }
 }
