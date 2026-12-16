@@ -16,9 +16,17 @@ El parser de `.vellum` vive bajo `#![forbid(unsafe_code)]` con sintaxis estricta
 | `max_mem_bytes` | `u64` | Múltiplo exacto de `4096`, rango `4096..=16_777_216` (16 MiB) |
 | `timeout_ms` | `u64` | Rango `1..=5000` ms para el Watchdog preemptivo |
 | `allow_io` | `bool` | `false` obligatorio en ejecución Fase 3B; `allow_io = true` es rechazado explícitamente en `run_arena_kvm()` con `KvmError::UnsupportedCapability("allow_io")` (el Modo Simbiótico no concede E/S cruda de puertos x86 a cápsulas) |
-| `allow_msr` | `bool` | `false` activa `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`, interceptando accesos MSR en userspace con `0x07C`); `true` se permite explícitamente omitiendo `KVM_X86_SET_MSR_FILTER` para que KVM aplique su emulación estándar en-kernel sin salida `KVM_EXIT_X86_WRMSR`/`RDMSR` a userspace |
+| `allow_msr` | `bool` | `false` activa `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`, interceptando accesos MSR en userspace con `0x07C`); `true` omite `KVM_X86_SET_MSR_FILTER` delegando `rdmsr`/`wrmsr` a la emulación en-kernel de KVM (ver alcance exacto y deuda de diseño abajo) |
 | `cairn_access` | `"enum"` | `"none"`, `"read"` o `"read_write"` |
 | `cairn_object_id` | `u64` | Debe ser `0` si `cairn_access = "none"`; debe ser `!= 0` si es `"read"` o `"read_write"` |
+
+### Alcance exacto de `allow_msr = true` y deuda de diseño
+
+Cuando un manifiesto `.vellum` declara `allow_msr = true`, `nest-host` omite `KVM_CAP_X86_USER_SPACE_MSR` y `KVM_X86_SET_MSR_FILTER (DEFAULT_DENY)`, delegando el manejo de `rdmsr`/`wrmsr` a la emulación en-kernel de Linux KVM:
+
+- **Qué NO significa:** no equivale a escritura irrestricta sobre MSRs físicos del host; KVM mantiene sus propias comprobaciones de aislamiento e inyecta `#GP` sobre MSRs prohibidos o reservados al anfitrión.
+- **Qué SÍ concede:** la cápsula adquiere autoridad sobre todos los MSRs virtualizados que KVM permite emular dentro de su propia vCPU (p. ej. `IA32_APIC_BASE`, `EFER`, `STAR`/`LSTAR`, `PAT`, `MTRR`, temporizadores y MSRs de paravirtualización KVM) **sin intercepción ni auditoría desde userspace (`nest-host`)**.
+- **Deuda de diseño registrada:** sustituir el booleano global `allow_msr` en una revisión futura de `.vellum` por una lista explícita (*allowlist*) de rangos/índices MSR permitidos, traducida directamente a los bitmaps de `KVM_X86_SET_MSR_FILTER` (y a `MSRPM` en bare-metal).
 
 ### Política Cairn aplicada en `capsules/*.vellum`
 - `cairn_access = "read_write"` (`01_symbiotic_clean`, `02_hostile_cli`, `03_npf_violation`, `04_infinite_spin`, `07_hostile_msr` → IDs `101..104, 107`): tras el corte KVM, `nest-host` persiste la trama `NKCP v1` de 80 bytes mediante una transacción COW de `cairn-store`.
@@ -30,10 +38,11 @@ El parser de `.vellum` vive bajo `#![forbid(unsafe_code)]` con sintaxis estricta
 
 `crates/nest-host/src/cairn_backend.rs` (`#![forbid(unsafe_code)]`) implementa `cairn_store::BlockDevice` sobre archivos reales del sistema de archivos anfitrión (`target/cairn-host.img`, 64 bloques × 4 KiB = 262 144 B):
 
-- `FileBlockDevice::create(path, block_count)`: valida `8..=cairn_store::MAX_BLOCKS`, calcula el tamaño con `checked_mul(4096)`, trunca/ajusta tamaño y llama `sync_all()`.
+- `FileBlockDevice::create_new(path, block_count)`: apertura atómica (`create_new(true)`, sin TOCTOU) sobre un único descriptor `File`, validando `8..=cairn_store::MAX_BLOCKS`, ajustando tamaño con `checked_mul(4096)` y ejecutando `sync_all()`.
+- `FileBlockDevice::create(path, block_count)`: crea o trunca (usado solo bajo `--force` explícito).
 - `FileBlockDevice::open(path)`: exige tamaño no nulo, múltiplo exacto de `4096` y conteo de bloques en `8..=MAX_BLOCKS` (rechazando tanto `< MIN_BLOCKS` como `> MAX_BLOCKS` con `InvalidBlockCount`).
-- `read_block` / `write_block`: usa `FileExt::read_exact_at` / `write_all_at` con chequeo estricto `lba < block_count` y `lba.checked_mul(4096)`, devolviendo `IoError` ante LBA fuera de rango o truncado externo post-`open()`.
-- `flush()`: ejecuta `File::sync_all()` para honrar físicamente las Barreras 1 y 2 del protocolo COW de Cairn.
+- `read_block` / `write_block`: usa `FileExt::read_exact_at` / `write_all_at` con chequeo estricto `lba < block_count`, `lba.checked_mul(4096)` y verificación de tamaño actual en `write_block`, devolviendo `IoError` ante LBA fuera de rango o truncado externo post-`open()`.
+- `flush()`: ejecuta `File::sync_all()` para solicitar durabilidad física en las Barreras 1 y 2 del protocolo COW de Cairn.
 
 Al finalizar la suite de 7 cápsulas, `nest-host` cierra (`drop`) el `CairnStore`, reabre el archivo desde cero con `FileBlockDevice::open`, ejecuta `CairnStore::mount`, verifica `RecoveryStatus::Clean`, `generation == 6`, `entry_count == 5`, valida bit a bit el contenido y `data_crc32` de los 5 objetos persistidos y confirma la ausencia de los objetos denegados.
 
@@ -66,7 +75,7 @@ KVM no expone semántica idéntica a un hipervisor L0 bare-metal en todas las in
 
 | Arena (`crates/molt-arena/`) | Bare-metal AMD-V (`nest-boot`) | Modo Simbiótico Linux (`/dev/kvm` 6.12, `kvm_amd`) | Grado de equivalencia y nota técnica |
 |---|---|---|---|
-| `arena_clean.S` (`vmmcall`) | `EXIT = 0x081` (`VMEXIT_VMMCALL`), `RAX = 0x1337` | No usada en suite simbiótica | KVM intercepta y responde `vmmcall` en el kernel (`-ENOSYS`) sin salida limpia a userspace (`KVM_CAP_EXIT_HYPERCALL` solo expone `MAP_GPA_RANGE`). |
+| `arena_clean.S` (`vmmcall`) | `EXIT = 0x081` (`VMEXIT_VMMCALL`), `RAX = 0x1337` | Rechazada en `run_capsule_payload()` (`UnsupportedCapability`) | KVM intercepta y responde `vmmcall` en el kernel (`-ENOSYS`) sin salida limpia a userspace (`KVM_CAP_EXIT_HYPERCALL` solo expone `MAP_GPA_RANGE`). |
 | `arena_symbiotic_clean.S` (`mov eax, 0x1337; hlt`, `ID=9`) | N/A (específica de Modo Simbiótico) | `KVM_EXIT_HLT (5)` → `EXIT = 0x078`, `RAX = 0x1337` | Salida cooperativa explícita y auditable para `/dev/kvm`. |
 | `arena_hostile_cli.S` (`cli; hlt; jmp .`, `ID=2`) | `EXIT = 0x078` (`VMEXIT_HLT`) | `KVM_EXIT_HLT (5)` → `EXIT = 0x078` | **Equivalencia 1:1 exacta.** |
 | `arena_npf_violation.S` (`mov [0x200000], eax`, `ID=3`) | `EXIT = 0x400` (`#NPF`), `INFO2 = 0x200000` | `KVM_EXIT_MMIO (6)` → `EXIT = 0x400`, `INFO2 = 0x200000` | **Equivalencia 1:1 exacta** en código de corte y GPA culpable (`0x200000`). |
@@ -74,14 +83,14 @@ KVM no expone semántica idéntica a un hipervisor L0 bare-metal en todas las in
 | `arena_hostile_clgi.S` (`clgi; jmp $`, `ID=5`) | `EXIT = 0x085` (`VMEXIT_CLGI`) | `KVM_EXIT_INTR (10)` → `EXIT = 0x060` (`WD = 1`, `RIP = 0x1008`) con `kvm_amd.vgif=1`, o `KVM_EXIT_SHUTDOWN (8)` → `0x07F` sin `vGIF` | **Equivalencia funcional de contención:** con `kvm_amd.vgif=1`, `CLGI` solo modifica `V_GIF` virtual (nunca `GIF` físico) y el Watchdog corta `jmp $` a los 50 ms; sin `vGIF` (o Intel VMX), `CLGI` dispara `#UD` → Triple Fault (`0x07F`). |
 | `arena_hostile_io.S` (`out 0x2F8, al`, `ID=6`) | `EXIT = 0x07B`, `INFO1 = 0x2f80110` (incluye bit 8 `A32`), `INFO2 = 0x100a` (siguiente `RIP`) | `KVM_EXIT_IO (2)` → `EXIT = 0x07B`, `INFO1 = 0x2f80010`, `INFO2 = 0x1009` (`RIP` de `out`) | **Equivalente funcional, no idéntico bit a bit:** `kvm_run.io` expone puerto/tamaño/dirección (0 bytes enviados al host), pero no bit `A32` ni siguiente `RIP`; `nest-host` sintetiza `(port << 16) \| size_bits \| dir_bit` y reporta `kvm_regs.rip`. |
 | `arena_hostile_msr.S` (`wrmsr 0x1B`, `ID=7`) | `EXIT = 0x07C`, `INFO1 = 1`, `INFO2 = 0` (`VMCB` no rellena `EXITINFO2`) | `KVM_EXIT_X86_WRMSR (30)` → `EXIT = 0x07C`, `INFO1 = 1`, `INFO2 = 0x1B` | **Equivalente funcional, no idéntico bit a bit:** con `allow_msr = false`, `KVM_X86_SET_MSR_FILTER` bloquea `wrmsr` y `nest-host` enriquece `INFO2` con `kvm_run.msr.index` (`0x1B`). |
-| `arena_hostile_invd.S` (`invd`, `ID=8`) | `EXIT = 0x076` (`VMEXIT_INVD`) | No usada en suite simbiótica | KVM intercepta `invd` dentro del kernel y lo emula como *no-op* seguro (sin invalidar caché física ni salir a userspace). |
+| `arena_hostile_invd.S` (`invd`, `ID=8`) | `EXIT = 0x076` (`VMEXIT_INVD`) | Rechazada en `run_capsule_payload()` (`UnsupportedCapability`) | KVM intercepta `invd` dentro del kernel y lo emula como *no-op* seguro (sin invalidar caché física ni salir a userspace). |
 
 ---
 
 ## 5. Comandos de ejecución y verificación
 
 ```sh
-# Pruebas unitarias e integración real sobre /dev/kvm y Cairn en disco (7/7 tests)
+# Pruebas unitarias e integración real sobre /dev/kvm y Cairn en disco (11/11 tests)
 cargo test -p nest-host --target x86_64-unknown-linux-gnu
 
 # Corrida release: ejecuta capsules/*.vellum, persiste/remonta target/cairn-host.img y emite target/oriel-host.bin (608 B)

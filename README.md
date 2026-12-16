@@ -26,9 +26,9 @@ A new system fails if it forces you to abandon the environment where you already
 * **Sovereign mode:** boots on bare metal (`x86_64` via **Limine v8**) with hardware virtualization support (**AMD-V / SVM**, **Intel VT-x / VMX**) and controlled degradation to Ring 3 on legacy hardware.
 
 #### II. The Seppuku Protocol (`Molt` + `Kaishakunin`)
-The best operating system is the one that knows how to step aside. When a workload needs 100% of the silicon, **Molt** temporarily abdicates control and hands the machine over to the execution arena.
+The best operating system is the one that knows how to step aside. When a workload needs direct access to the silicon, **Molt** temporarily abdicates control and hands the machine over to the execution arena.
 
-Beneath it remains a single immutable watcher: the **Kaishakunin**, a hypervisor micro-monitor whose executable code and read-only data (`.text + .rodata`, currently 16 607 B) stay strictly below a **32 KiB** budget enforced by `make size-check`. That budget bounds code size, not the total trusted surface: mutable data, stacks, and structures such as the IOPM/MSRPM bitmaps and VMCB are accounted separately. Faults that intercept immediately (nested page faults, denied I/O or MSR access, hostile instructions) cut the arena on the intercept; a pure infinite loop is cut by the calibrated **50 ms** watchdog. In both cases the *Kaishakunin* extracts the forensic register report and restores the clean state.
+Beneath it remains a single immutable watcher: the **Kaishakunin**, a hypervisor micro-monitor whose executable code and read-only data (`.text + .rodata`, currently `16 607 B`) stay strictly below a **32 KiB** budget enforced by `make size-check`. That budget bounds code and read-only data size, not the total trusted surface (TCB): the measured ELF mutable RAM surface is `.data = 4 B` + `.bss = 98 304 B` (96 KiB covering IOPM 12 KiB, MSRPM 8 KiB, IST stacks 16 KiB, NPT/APIC page tables 28 KiB, VMCBs/HSAVE/ARENA/IDT 20 KiB, small statics 178 B, and 12 110 B of 4 KiB alignment padding; total loadable ELF = `115 147 B`, see [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable)). Faults that intercept immediately (nested page faults, denied I/O or MSR access, hostile instructions) cut the arena on the intercept; a pure infinite loop is cut by the calibrated **50 ms** watchdog. In both cases the *Kaishakunin* extracts the forensic register report and restores the clean state.
 
 #### III. Orthogonal, reversible state (`Cairn`)
 In **NEST** there are no inherited paths (`/etc`, `/var`). **Cairn** stores state orthogonally through *shadow paging* and dual A/B superblocks, with double `flush()` barriers between index and superblock writes. Within its tested failure model — power loss or torn writes at any write step, assuming the block device honours `flush()`/`sync_all()` ordering — a transaction recovers as either the previous or the new generation, never a half-finished state; this is exercised by a 20-test power-loss/torn-write suite. Rolling back one generation (`G → G+1`, monotonic) is a structural property of the store, not an optional feature of each program. CRC-32 checksums detect accidental corruption; they are not cryptographic authenticity.
@@ -54,7 +54,7 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 
 | Subsystem / Crate | Status | Details |
 |---|---|---|
-| `crates/nest-boot` (AMD-V / SVM + NPT) | **Implemented & verified** | Limine v8 higher-half, own 64-bit GDT/TSS (`IST1`/`IST2`), 34-gate IDT (`0..31` + `0x40` + `0xFF`), `HOST_VMCB` preserving `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, 4-level NPT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), `LAPIC IRR` clean drain, `.text + .rodata = 16 607 B` (`< 32 KiB` enforced by `make size-check`) |
+| `crates/nest-boot` (AMD-V / SVM + NPT) | **Implemented & verified** | Limine v8 higher-half, own 64-bit GDT/TSS (`IST1`/`IST2`), 34-gate IDT (`0..31` + `0x40` + `0xFF`), `HOST_VMCB` preserving `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, 4-level NPT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), `LAPIC IRR` clean drain; `.text + .rodata = 16 607 B` (`< 32 KiB` via `make size-check`), mutable ELF `.data + .bss = 98 308 B` (total loadable ELF `115 147 B`) |
 | `crates/molt-arena` (9 ASM arenas) | **Implemented & verified** | 8 bare-metal arenas validated in QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) for cooperative `/dev/kvm` symbiotic execution |
 | `crates/nest-core` (NKCP v1 + CRC-32) | **Implemented & verified** | `#![no_std]` binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B with `FEAT_KVM_SYMBIOTIC`, `NkcpForensicReport` 64 B), bitwise & streaming 4 KiB CRC-32 IEEE, exact-length validation |
 | `crates/cairn-store` (Cairn v1 + Rollback) | **Implemented & verified** | `#![no_std]` + `#![forbid(unsafe_code)]` orthogonal COW store with shadow paging, dual A/B superblocks, double `flush()` barrier, 1-step monotonic A/B `rollback_to_previous_slot()` (`G → G+1`), 20-test power-loss/torn-write suite, and real disk backend (`FileBlockDevice`) |
@@ -68,7 +68,7 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 
 ### 5. Steel rules of the project
 
-1. **Inviolable budget:** the *Kaishakunin* executable (`.text + .rodata`) must always remain below **32 KiB** (enforced via `make size-check`). This is a code-size budget, not a claim about total trusted surface; mutable data, stacks, and control structures are documented separately.
+1. **Code-size budget:** the *Kaishakunin* executable and constants (`.text + .rodata`, currently `16 607 B`) must remain below **32 KiB** (enforced via `make size-check`). This bounds code/constants size, not the total TCB; mutable RAM (`.data = 4 B`, `.bss = 98 304 B`) and loadable metadata (`232 B`) are measured and documented separately in [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable).
 2. **Zero POSIX in the kernel:** `fork`, Unix paths, and UID/GID models never enter `nest-core`, `nest-boot`, or `cairn-store`.
 3. **Verifiable evidence:** every advance is validated on QEMU/KVM and real hardware with literal outputs, audited ELF sizes (`cargo size`), and a chronological record in [`docs/devlog/`](docs/devlog/).
 4. **Reversibility first:** failing must be cheap, immediate, and harmless.
@@ -115,7 +115,7 @@ uv run python -m nest_mcp_bridge.cli ../../target/oriel-host.bin
 ```
 
 Expected results:
-- Sovereign Mode: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`, 9 NKCP frames (688 bytes) on COM2, `.text + .rodata = 16 607 B`.
+- Sovereign Mode: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`, 9 NKCP frames (688 bytes) on COM2, `.text + .rodata = 16 607 B` (`.data + .bss = 98 308 B`).
 - Symbiotic Mode: `[NEST-HOST] PHASE 3B OK — SYMBIOTIC MODE VERIFIED`, 8 NKCP frames (608 bytes) in `target/oriel-host.bin`, `target/cairn-host.img` remounted `Clean`.
 - `eft` CLI: `.nest` v1 pack/verify/inspect/run (128 B NKCP export verified by Oriel) + atomic A/B Cairn rollback (`G → G+1`).
 

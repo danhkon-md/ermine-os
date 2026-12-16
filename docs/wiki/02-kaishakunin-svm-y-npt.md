@@ -1,6 +1,6 @@
 # 02. Kaishakunin: Hipervisor AMD-V (SVM), VMCB, NPT y Watchdog APIC
 
-Este documento detalla el diseño y los contratos binarios del micro-monitor **Kaishakunin** (`crates/nest-boot/src/arch/x86_64/{gdt.rs,gdt_load.S,idt.rs,idt_stubs.S,apic.rs,svm.rs,svm_trampoline.S}`) para ejecutar arenas del **Protocolo Seppuku** sobre silicio AMD-V (`x86_64-unknown-none`) con confinamiento real de Ring 0 (IOPM + MSRPM + intercepciones completas), aislamiento NPT y preempción hermética calibrada por hardware.
+Este documento detalla el diseño y los contratos binarios del micro-monitor **Kaishakunin** (`crates/nest-boot/src/arch/x86_64/{gdt.rs,gdt_load.S,idt.rs,idt_stubs.S,apic.rs,svm.rs,svm_trampoline.S}`) para ejecutar arenas del **Protocolo Seppuku** sobre silicio AMD-V (`x86_64-unknown-none`) con confinamiento real de Ring 0 (IOPM + MSRPM + intercepciones completas), aislamiento NPT y preempción acotada por hardware (intercepción inmediata de trampas `#NPF`/`IOIO`/`MSR`/`HLT`/`CLGI`/`INVD` y watchdog calibrado a `50 ms` para bucles infinitos).
 
 ---
 
@@ -16,7 +16,7 @@ Este documento detalla el diseño y los contratos binarios del micro-monitor **K
 3. **Enmascaramiento PIC 8259 e IDT de 34 gates (`idt.rs` + `idt_stubs.S`):**
    - Antes de habilitar cualquier interrupción se enmascaran ambos PICs legados (`out 0x21, 0xFF`, `out 0xA1, 0xFF`).
    - Instala **34 gates activos** usando `KERNEL_CS = 0x08`:
-     - Vectores `0..31`: stubs para las 32 excepciones arquitectónicas normalizando el marco de pila con `push 0` en excepciones sin error code (`RSP % 16 == 0` garantizado antes de `call nest_exception_handler`). `#DF` (8) usa `IST1`; `NMI` (2) usa `IST2` y handler dedicado `isr_nmi` (incrementa `NMI_COUNT`, sin `EOI`).
+     - Vectores `0..31`: stubs para las 32 excepciones arquitectónicas normalizando el marco de pila con `push 0` en excepciones sin error code (`RSP % 16 == 0` asegurado antes de `call nest_exception_handler`). `#DF` (8) usa `IST1`; `NMI` (2) usa `IST2` y handler dedicado `isr_nmi` (incrementa `NMI_COUNT`, sin `EOI`).
      - Vector `0x40` (`isr_apic_timer`): preserva 9 registros volátiles (`RSP % 16 == 0`), incrementa `WATCHDOG_FIRES` o `WATCHDOG_EDGE_DRAINS` según `DRAINING_EDGE`, escribe `0` en `LAPIC EOI` (`0x0B0`) y retorna con `iretq`.
      - Vector `0xFF` (`isr_spurious`): retorno silencioso `iretq` sin escribir `EOI`.
 4. **Mapeo MMIO seguro del Local APIC y calibración PIT Canal 2 (`apic.rs`):**
@@ -115,6 +115,47 @@ clgi → sti → vmsave [HOST_VMCB] → vmload [VMCB] → vmrun [VMCB] → vmsav
 | 8 | `arena_hostile_invd.S` | `invd` | `0x076` (`INVD`) | `0x0` | `0x0` | `0x1005` | `0x14fd0008` | `35360` | `0` | `RESCUED OK` |
 
 - **Tamaño ELF (`make size-check`, Fase 2C):** `.text = 13 199 B`, `.rodata = 3 408 B`, `.text + .rodata = 16 607 B` (**50.7%** del presupuesto estricto de **32 768 B**).
+
+---
+
+## 6. Superficie medida del binario ELF (código/constantes vs RAM mutable)
+
+El límite de **32 KiB** verificado por `make size-check` acota estrictamente el código ejecutable y las constantes de solo lectura (`.text + .rodata`), **no** la superficie total de confianza (TCB) ni la memoria mutable en ejecución.
+
+Mediciones literales obtenidas sobre `target/x86_64-unknown-none/release/nest-boot` con `readelf -S`, `size -A` y `nm --print-size -n`:
+
+### 6.1. Secciones cargables (`ALLOC`)
+
+| Sección ELF | Flags | Tamaño exacto | Rol |
+|---|---|---:|---|
+| `.text` | `AX` | `13 199 B` (`0x338f`) | Código ejecutable del monitor (incluido en `make size-check`) |
+| `.rodata` | `AMS` | `3 408 B` (`0x0d50`) | Constantes y arenas embebidas (incluido en `make size-check`) |
+| **Subtotal presupuesto (`make size-check`)** | **`AX + AMS`** | **`16 607 B`** | **50.7 % del límite de `32 768 B` (32 KiB)** |
+| `.limine_requests` | `WAo` | `216 B` (`0xd8`) | 6 solicitudes/marcadores de arranque Limine v8 |
+| `.got` | `WA` | `16 B` (`0x10`) | Tabla global de offsets |
+| `.data` | `WA` | `4 B` (`0x04`) | `apic::TICKS_PER_MS` (calibración PIT → LAPIC) |
+| `.bss` | `WA` (`NOBITS`) | `98 304 B` (`0x18000`, **96 KiB**) | Pilas IST, bitmaps IOPM/MSRPM, VMCBs, NPT, tablas APIC e IDT |
+| **Total cargable en ELF** | **`ALLOC`** | **`115 147 B`** (~`112.4 KiB`) | Sin incluir la pila inicial ni tablas de páginas heredadas de Limine |
+
+### 6.2. Desglose exacto de la superficie mutable en `.data` (`4 B`) y `.bss` (`98 304 B`)
+
+| Símbolo(s) reales (`nm`) | Sección | Tamaño exacto | Propósito |
+|---|---|---:|---|
+| `svm::IOPM_AREA` | `.bss` | `12 288 B` (3 × 4 KiB) | Bitmap físico I/O (`0xFF`, 65 536 puertos interceptados) |
+| `svm::MSRPM_AREA` | `.bss` | `8 192 B` (2 × 4 KiB) | Bitmap físico MSR (`0xFF`, todos los MSRs interceptados) |
+| `gdt::DF_IST1_STACK` | `.bss` | `8 192 B` (8 KiB) | Pila dedicada `IST1` para `#DF` (vector 8) |
+| `gdt::NMI_IST2_STACK` | `.bss` | `8 192 B` (8 KiB) | Pila dedicada `IST2` para `NMI` (vector 2) |
+| `svm::NPT_{PML4,PDPT,PD,PT}` | `.bss` | `16 384 B` (4 × 4 KiB) | Tablas NPT de 4 niveles para aislar `ARENA_PAGE` |
+| `apic::APIC_{PDPT,PD,PT}` | `.bss` | `12 288 B` (3 × 4 KiB) | Tablas de mapeo MMIO uncacheable (`PWT\|PCD`) del Local APIC |
+| `svm::VMCB_AREA` | `.bss` | `4 096 B` (4 KiB) | `VMCB` del huésped |
+| `svm::HOST_VMCB` | `.bss` | `4 096 B` (4 KiB) | `VMCB` de preservación de `TR`/`TSS` del host |
+| `svm::HSAVE_AREA` | `.bss` | `4 096 B` (4 KiB) | Área `MSR VM_HSAVE_PA` del host |
+| `svm::ARENA_PAGE` | `.bss` | `4 096 B` (4 KiB) | Página física de ejecución de la arena huésped |
+| `idt::IDT` | `.bss` | `4 096 B` (4 KiB) | Tabla IDT de 256 entradas (`34` gates activos) |
+| `gdt::TSS` (`104 B`), `gdt::GDT` (`40 B`), contadores y flags (`34 B`: `WATCHDOG_FIRES`, `WATCHDOG_EDGE_DRAINS`, `NMI_COUNT`, `LAPIC_VIRT_BASE`, `COM1_INITIALIZED`, `DRAINING_EDGE`) | `.bss` | `178 B` | Descriptores de segmento/TSS y estado atómico del monitor |
+| Padding de alineación a 4 KiB / 16 B en `.bss` | `.bss` | `12 110 B` | Huecos exigidos por `#[repr(align(4096))]` entre símbolos |
+| `apic::TICKS_PER_MS` | `.data` | `4 B` | Ticks calibrados del APIC Timer por milisegundo |
+| **Total mutable (`.data + .bss`)** | **`.data + .bss`** | **`98 308 B`** | **`4 B` en `.data` + `98 304 B` en `.bss`** |
 
 ---
 

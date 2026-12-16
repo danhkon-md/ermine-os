@@ -2,7 +2,7 @@
 
 **Cairn** (`crates/cairn-store`) es el motor de almacenamiento persistente post-Unix de Ermine / NEST. Está diseñado en Rust **`#![no_std]`**, **`#![forbid(unsafe_code)]`**, **cero `alloc`** y **cero conceptos POSIX** (sin rutas `/etc`/`/var`, sin inodos mutables ni permisos UID/GID): todos los objetos se direccionan mediante un `object_id: u64` opaco (`!= 0`).
 
-La atomicidad ante cortes de energía (*crash consistency*) es una propiedad estructural garantizada por **shadow paging (Copy-On-Write)**, **doble superbloque A/B** y **doble barrera de `flush()`**.
+Dentro de su modelo de fallo probado —cortes de energía o escrituras desgarradas (*torn writes*) en cualquier paso de escritura, asumiendo que el dispositivo de bloques honra el orden de `flush()`/`sync_all()`— Cairn mantiene atomicidad transaccional (*crash consistency*) mediante **shadow paging (Copy-On-Write)**, **doble superbloque A/B** y **doble barrera de `flush()`**. Los CRC-32 detectan corrupción accidental o truncado en disco; **no** proveen firma ni autenticidad criptográfica.
 
 ---
 
@@ -69,7 +69,7 @@ Todos los tamaños y offsets están verificados en compilación mediante `const`
 
 ## 3. Protocolo COW, doble barrera de `flush()` y recuperación A/B
 
-### Regla inviolable Copy-On-Write (`begin_tx`)
+### Invariante Copy-On-Write (`begin_tx`)
 1. Se marca en `BlockBitmap` el conjunto ocupado: `LBA 0`, `LBA 1`, `root_block` activo y **todos los extents de la generación activa `G`**.
 2. Se reserva anticipadamente **1 bloque libre** (`shadow_root_block`) para el futuro `CairnIndexBlock` de `commit()`, evitando fallos tardíos tras escribir datos.
 3. Ningún `put()` ni `delete()` puede sobreescribir ni liberar bloques de la generación `G`; `put()` verifica la existencia de un *run* contiguo libre **antes** de emitir cualquier escritura al dispositivo.
@@ -77,7 +77,7 @@ Todos los tamaños y offsets están verificados en compilación mediante `const`
 ### Secuencia estricta de `commit()` (doble barrera)
 1. Escribir todos los bloques de datos nuevos en LBAs libres (`>= 2`).
 2. Escribir `CairnIndexBlock` (`generation = G + 1`) en `shadow_root_block`.
-3. **Barrera 1 (`device.flush()`):** garantiza que todos los datos e índice *shadow* sean durables antes de alterar cualquier superbloque.
+3. **Barrera 1 (`device.flush()`):** solicita la persistencia durable de todos los datos e índice *shadow* (sujeto a que el hardware/controlador de disco honre `flush()`/`sync_all()`) antes de alterar cualquier superbloque.
 4. Escribir el superbloque alterno (`Slot A ↔ Slot B`, `generation = G + 1`, `root_block = shadow_root_block`, `flags = 0`).
 5. **Barrera 2 (`device.flush()`):** hace durable la transición atómica a `G + 1`.
 

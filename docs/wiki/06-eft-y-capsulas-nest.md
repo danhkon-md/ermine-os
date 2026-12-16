@@ -34,7 +34,7 @@ Una cápsula `.nest` v1 es un archivo contiguo sin padding implícito compuesto 
 
 ### Garantías y límites técnicos
 * **Honestidad sobre CRC-32:** los tres `CRC-32/ISO-HDLC IEEE` (`header_crc32`, `vellum_crc32`, `payload_crc32`) detectan corrupción accidental o truncado en almacenamiento/transporte; **NO proveen firma criptográfica ni autenticidad frente a manipulación deliberada**.
-* **Protección anti-DoS por metadatos (lectura `.nest` y entradas de `eft pack`):** `MAX_NEST_FILE_SIZE = 64 + 65_536 + 16_777_216 = 16_842_816 B`. Además, `eft pack` valida sus entradas `--vellum` (≤ 65 536 B) y `--bin` (≤ 16 777 216 B) exigiendo archivo regular (`metadata.is_file()`, rechazando `/dev/zero`, FIFOs y directorios), verificando `metadata.len()` antes de asignar y leyendo con `file.take(max_len + 1)`. `read_and_verify_nest_file()` comprueba `file.metadata()?.len() <= MAX_NEST_FILE_SIZE` antes de asignar memoria, lee primero exactamente 64 B de cabecera, valida `64 + vellum_len + payload_len == file_len` con aritmética `checked` (cero truncado y cero bytes sobrantes) y solo entonces asigna el cuerpo.
+* **Protección anti-DoS por metadatos (lectura `.nest` y entradas de `eft pack`):** `MAX_NEST_FILE_SIZE = 64 + 65_536 + 16_777_216 = 16_842_816 B`. Tanto `read_and_verify_nest_file()` como `eft pack` (`--vellum` ≤ 65 536 B y `--bin` ≤ 16 777 216 B) abren con `O_NONBLOCK` (`nest_host::OS_O_NONBLOCK`) para no bloquear en FIFOs sin escritor, exigen archivo regular (`metadata.is_file()`, rechazando `/dev/zero`, FIFOs y directorios), validan `metadata.len()` antes de asignar memoria y leen de forma acotada (`file.take(max_len + 1)` en `eft pack` y cabecera de 64 B + `64 + vellum_len + payload_len == file_len` en `.nest`).
 * **Coherencia de identidad (`arena_id` ↔ `manifest.arena` ↔ `NKCP`):**
   * `arena_id` `1..=9` están reservados para las 9 arenas oficiales de `crates/molt-arena/` y `pack`/`verify` exigen coincidencia exacta con su nombre oficial en `manifest.arena` (y prohíben empaquetar un nombre oficial bajo un ID `>= 10`).
   * `arena_id >= 10` están habilitados para payloads personalizados; `tools/oriel-mcp` los decodifica limpiamente como `custom_arena_<id>`.
@@ -57,6 +57,7 @@ Una cápsula `.nest` v1 es un archivo contiguo sin padding implícito compuesto 
     5. `EXIT_IOIO (0x07B)` con `!manifest.allow_io` — acceso de puerto E/S bloqueado.
     6. `EXIT_MSR (0x07C)` con `!manifest.allow_msr` — acceso MSR bloqueado por `KVM_X86_SET_MSR_FILTER`.
   * **`VERDICT_FAIL (0)`** para cualquier otro caso (`EXIT_INTR` con `watchdog_fires == 0`, `EXIT_IOIO` con `allow_io == true`, `EXIT_MSR` con `allow_msr == true`, o cualquier `exit_reason` interno/no reconocido).
+  * **Alcance de `allow_msr = true` y deuda de diseño:** omitir `KVM_X86_SET_MSR_FILTER` no otorga acceso irrestricto a MSRs físicos del host (KVM sigue aplicando sus comprobaciones e inyectando `#GP`), pero concede a la cápsula autoridad sobre los MSRs virtualizados de su propia vCPU sin auditoría desde userspace; reemplazar el booleano global por una *allowlist* explícita de rangos/índices MSR queda registrado como deuda de diseño en [Wiki 05](05-nest-host-y-vellum.md#alcance-exacto-de-allow_msr--true-y-deuda-de-diseño).
 
 ---
 
@@ -85,7 +86,7 @@ Una cápsula `.nest` v1 es un archivo contiguo sin padding implícito compuesto 
 | `0` | `OK` | Operación completada correctamente |
 | `2` | `USAGE` | Subcomando desconocido, banderas inválidas o argumentos faltantes |
 | `3` | `NEST_VERIFY` | Error de formato `.nest`, CRC-32, `.vellum`, coherencia `arena_id`, reserva de pila, límite anti-DoS o rechazo de sobrescritura en `.nest`/`--nkcp-out` sin `--force` |
-| `4` | `KVM` | Fallo de `/dev/kvm`, `UnsupportedCapability` (p. ej. `allow_io = true`) o veredicto `FAIL` |
+| `4` | `KVM` | Fallo de `/dev/kvm`, `UnsupportedCapability` (p. ej. `allow_io = true` o IDs bare-metal-only `1`/`8`) o veredicto `FAIL` |
 | `5` | `CAIRN` | Error de `cairn-store` / `FileBlockDevice` (`open`/`mount`/`init`/`rollback` no disponible/corrupción/sobrescritura sin `--force`) |
 
 En modo `--json`, los errores se imprimen por `stdout` como JSON estructurado con el mismo código de salida del proceso:

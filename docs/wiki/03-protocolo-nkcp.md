@@ -18,7 +18,7 @@ Cada trama en el flujo continuo se compone de una cabecera fija de **16 bytes** 
 ```
 
 - **Algoritmo de integridad:** CRC-32/ISO-HDLC IEEE (polinomio reflejado `0xEDB8_8320`, vector estándar `"123456789"` → `0xCBF43926`).
-- **Cobertura exacta:** `crc32(header[0..12] || payload[0..payload_len])`, bit a bit idéntico a `zlib.crc32` en Python.
+- **Cobertura exacta y alcance:** `crc32(header[0..12] || payload[0..payload_len])`, bit a bit idéntico a `zlib.crc32` en Python. Este CRC-32 detecta corrupción accidental o truncado en el enlace serie o en disco; **no** provee autenticidad ni firma criptográfica frente a manipulación deliberada.
 - **Reglas estrictas de validación (Fase 2C):**
   - `nest_core::validate_frame` exige longitud exacta (`frame.len() == total_len`, rechazando tanto truncado como `TrailingBytes`).
   - `parse_stream` en Python rechaza flujos vacíos, exige que la primera trama sea `BootInfo` con `seq == 0` y acepta cualquier número de tramas válidas subsecuentes con secuencia monotónica.
@@ -66,7 +66,7 @@ Cada trama en el flujo continuo se compone de una cabecera fija de **16 bytes** 
 
 ## 3. Transporte `COM2`, Modo Simbiótico y Puente MCP Oriel (`tools/oriel-mcp`)
 
-- **Modo Soberano (`crates/nest-boot/src/serial.rs`):** `COM2` (`0x2F8`, 115200 8N1) transmite bytes crudos sin traducción `\n` → `\r\n`. Antes de entrar a `nest_halt`, `Com2::flush()` espera el bit 6 (`TEMT`, `0x40`) del registro `LSR` (`0x2F8 + 5`) para garantizar la salida íntegra de las **9 tramas (48 B + 8 × 80 B = 688 bytes exactos)**. Si la arena `arena_hostile_io` lograra filtrar 1 solo byte hacia `0x2F8`, la captura excedería 688 bytes y fallaría el parser/CRC.
+- **Modo Soberano (`crates/nest-boot/src/serial.rs`):** `COM2` (`0x2F8`, 115200 8N1) transmite bytes crudos sin traducción `\n` → `\r\n`. Antes de entrar a `nest_halt`, `Com2::flush()` espera el bit 6 (`TEMT`, `0x40`) del registro `LSR` (`0x2F8 + 5`) para vaciar el transmisor UART antes de detener la CPU y emitir completas las **9 tramas (48 B + 8 × 80 B = 688 bytes exactos)**. Si la arena `arena_hostile_io` lograra filtrar 1 solo byte hacia `0x2F8`, la captura excedería 688 bytes y fallaría el parser/CRC.
 - **Modo Simbiótico (`crates/nest-host`):** emite las **8 tramas (48 B + 7 × 80 B = 608 bytes exactos)** a `target/oriel-host.bin` con el bit `FEAT_KVM_SYMBIOTIC` (`1 << 4`) activo en `NkcpBootInfo.features`.
 - **Captura QEMU (`Makefile`):** `-serial stdio` (COM1 texto) seguido de `-serial file:target/oriel-com2.bin` (COM2 binario, limpiado con `rm -f` al inicio de cada corrida y ejecutado bajo `timeout 15s`).
 - **Decodificador CLI:**
@@ -76,5 +76,5 @@ Cada trama en el flujo continuo se compone de una cabecera fija de **16 bytes** 
   uv run python -m nest_mcp_bridge.cli ../../target/oriel-host.bin
   ```
 - **Servidor MCP (`FastMCP("oriel-nkcp")`):** `nest_mcp_bridge/server.py` expone `oriel_inspect_capture(path: str)` sobre `stdio` (con límite 16 MiB y logs exclusivamente a `sys.stderr`).
-- **Verificación hermética y *golden fixture*:**
+- **Verificación reproducible y *golden fixture*:**
   - `tools/oriel-mcp/tests/fixtures/nkcp_golden.bin` (688 B reales versionados) se valida siempre en `uv run pytest`; los tests de integración sobre `target/oriel-com2.bin` (QEMU) y `target/oriel-host.bin` (`nest-host`) son opcionales vía `@pytest.mark.skipif`.
