@@ -32,6 +32,7 @@ FEAT_SVM = 1 << 0
 FEAT_NPT = 1 << 1
 FEAT_VMX = 1 << 2
 FEAT_LAPIC_WD = 1 << 3
+FEAT_KVM_SYMBIOTIC = 1 << 4
 
 ARENA_NAMES: dict[int, str] = {
     1: "arena_clean",
@@ -42,6 +43,7 @@ ARENA_NAMES: dict[int, str] = {
     6: "arena_hostile_io",
     7: "arena_hostile_msr",
     8: "arena_hostile_invd",
+    9: "arena_symbiotic_clean",
 }
 
 VERDICT_NAMES: dict[int, str] = {
@@ -123,6 +125,8 @@ def _decode_features(mask: int) -> list[str]:
         names.append("VMX")
     if mask & FEAT_LAPIC_WD:
         names.append("LAPIC_WD")
+    if mask & FEAT_KVM_SYMBIOTIC:
+        names.append("KVM_SYMBIOTIC")
     return names
 
 

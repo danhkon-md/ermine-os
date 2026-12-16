@@ -24,17 +24,18 @@ Usa siempre los nombres oficiales en código, commits y documentación:
 * **Oriel:** canal binario **NKCP** (`COM2`) y puente MCP (`tools/oriel-mcp`).
 * **Vellum:** manifiestos de capacidades (`.vellum`).
 
-### Estado actual de implementación (Fase 3A)
+### Estado actual de implementación (Fase 3B)
 
 | Componente | Estado | Alcance verificado |
 |---|---|---|
-| `crates/nest-boot` (AMD-V/SVM + NPT) | **Implementado** | Limine v8, GDT/TSS/IST propios, IDT 34 gates (`0..31`+`0x40`+`0xFF`), `HOST_VMCB` preservando `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, NPT 4 niveles, Watchdog APIC calibrado con PIT Canal 2 y drenado `LAPIC IRR`, gate `make size-check < 32 KiB` |
-| `crates/molt-arena` (8 arenas ASM) | **Implementado** | `clean`, `hostile_cli`, `npf_violation`, `infinite_spin`, `hostile_clgi`, `hostile_io`, `hostile_msr`, `hostile_invd` (8/8 verificadas en QEMU/KVM) |
-| `crates/nest-core` (NKCP v1) | **Implementado** | Contrato `#![no_std]` (`NkcpHeader`, `NkcpBootInfo`, `NkcpForensicReport`, CRC-32 IEEE) con pruebas unitarias en host |
-| `crates/cairn-store` (Cairn v1) | **Implementado (Fase 3A)** | Motor ortogonal `#![no_std]` + `#![forbid(unsafe_code)]` con *shadow paging*, doble superbloque A/B, doble barrera `flush()` y suite de *power-loss testing* (integración en dispositivo de bloques bare-metal/host en Fase 3B) |
-| `tools/oriel-mcp` (Oriel offline + MCP) | **Implementado** | Decodificador CLI + servidor `FastMCP("oriel-nkcp")` sobre capturas `COM2` (9 tramas / 688 B), fixture *golden* y suite `pytest` |
+| `crates/nest-boot` (AMD-V/SVM + NPT) | **Implementado** | Limine v8, GDT/TSS/IST propios, IDT 34 gates (`0..31`+`0x40`+`0xFF`), `HOST_VMCB` preservando `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, NPT 4 niveles, Watchdog APIC calibrado con PIT Canal 2 y drenado `LAPIC IRR`, gate `make size-check < 32 KiB` (`16 607 B`) |
+| `crates/molt-arena` (9 arenas ASM) | **Implementado** | 8 arenas bare-metal verificadas en QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) para salida cooperativa en `/dev/kvm` |
+| `crates/nest-core` (NKCP v1) | **Implementado** | Contrato `#![no_std]` (`NkcpHeader`, `NkcpBootInfo` con `FEAT_KVM_SYMBIOTIC`, `NkcpForensicReport`, CRC-32 IEEE) con pruebas unitarias en host |
+| `crates/cairn-store` (Cairn v1) | **Implementado** | Motor ortogonal `#![no_std]` + `#![forbid(unsafe_code)]` con *shadow paging*, doble superbloque A/B, doble barrera `flush()`, 16 pruebas de *power-loss testing* y backend real en disco (`FileBlockDevice`) activo en `nest-host` |
+| `crates/nest-host` + `capsules/*.vellum` | **Implementado (Fase 3B)** | Modo Simbiótico Linux sobre `/dev/kvm` con Watchdog `SIGUSR1`/`KVM_SET_SIGNAL_MASK`, `KVM_X86_SET_MSR_FILTER`, parser estricto `.vellum` v1 (`#![forbid(unsafe_code)]`), persistencia + remontaje frío en `target/cairn-host.img` y emisión `NKCP v1` (8 tramas / 608 B) |
+| `tools/oriel-mcp` (Oriel offline + MCP) | **Implementado** | Decodificador CLI + servidor `FastMCP("oriel-nkcp")` sobre capturas `COM2` (688 B) y `nest-host` (608 B), fixture *golden* y suite `pytest` (7/7) |
 | Intel VT-x (`VMX`/`EPT`) y degradación Ring 3 | **Planificado** | Solo detección CPUID; sin backend VMCS/EPT aún |
-| `crates/nest-host`, `eft-cli`, `Husk`, `Vellum`, Oriel *live* | **Planificado (vacío)** | Carpetas reservadas para fases posteriores |
+| `crates/eft-cli`, `Husk`, `Aerie`, driver bare-metal `virtio-blk`, Oriel *live* | **Planificado (vacío)** | Reservados para Fase 4 y posteriores |
 
 ---
 
@@ -77,7 +78,7 @@ Cada tarea de programación se considera **incompleta** hasta que su evidencia t
 
 ### 3.3. Reglas de actualización de `docs/wiki/`
 * **Actualización de índice:** cada vez que crees un nuevo artículo en `docs/wiki/NN-nombre.md`, enlázalo en `docs/wiki/_Sidebar.md` y en la sección de documentación del `README.md`.
-* **Contratos binarios sincronizados:** si modificas cualquier `#[repr(C)]` en `nest-core` (como `NkcpHeader`, `NkcpForensicReport`, superbloques de `cairn-store` o `VMCB`), actualiza de inmediato la tabla de offsets correspondiente en la Wiki y verifica que `tools/oriel-mcp/nest_mcp_bridge/protocol.py` siga coincidiendo byte por byte.
+* **Contratos binarios sincronizados:** si modificas cualquier `#[repr(C)]` en `nest-core` (como `NkcpHeader`, `NkcpForensicReport`, superbloques de `cairn-store` o `VMCB`), actualiza de inmediato la tabla de offsets correspondiente en la Wiki y verifica que `tools/oriel-mcp/nest_mcp_bridge/protocol.py` siga coincidiendo byte a byte.
 * **Prohibido inventar evidencia:** jamás escribas salidas de QEMU, hashes, ciclos TSC o tamaños ELF simulados como si fueran reales. Si algo no se pudo ejecutar en la Dell, márcalo explícitamente como `[PENDIENTE DE VERIFICACIÓN EN QEMU]`.
 
 ---

@@ -1,0 +1,10 @@
+# Ermine / NEST — Manifiesto Vellum v1: bucle infinito hostil blindado con CLI (Watchdog 50 ms)
+version = 1
+name = "infinite_spin"
+arena = "arena_infinite_spin"
+max_mem_bytes = 4096
+timeout_ms = 50
+allow_io = false
+allow_msr = false
+cairn_access = "read_write"
+cairn_object_id = 104

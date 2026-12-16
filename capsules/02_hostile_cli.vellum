@@ -1,0 +1,10 @@
+# Ermine / NEST — Manifiesto Vellum v1: arena hostil CLI + HLT
+version = 1
+name = "hostile_cli"
+arena = "arena_hostile_cli"
+max_mem_bytes = 4096
+timeout_ms = 50
+allow_io = false
+allow_msr = false
+cairn_access = "read_write"
+cairn_object_id = 102

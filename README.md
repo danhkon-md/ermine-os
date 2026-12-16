@@ -50,18 +50,19 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 
 ---
 
-### 4. Current Implementation Status (Phase 3A)
+### 4. Current Implementation Status (Phase 3B)
 
 | Subsystem / Crate | Status | Details |
 |---|---|---|
 | `crates/nest-boot` (AMD-V / SVM + NPT) | **Implemented & verified** | Limine v8 higher-half, own 64-bit GDT/TSS (`IST1`/`IST2`), 34-gate IDT (`0..31` + `0x40` + `0xFF`), `HOST_VMCB` preserving `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, 4-level NPT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), `LAPIC IRR` clean drain, `.text + .rodata = 16 607 B` (`< 32 KiB` enforced by `make size-check`) |
-| `crates/molt-arena` (8 ASM arenas) | **Implemented & verified** | 8/8 arenas validated in QEMU/KVM (`arena_clean`, `arena_hostile_cli`, `arena_npf_violation`, `arena_infinite_spin`, `arena_hostile_clgi`, `arena_hostile_io`, `arena_hostile_msr`, `arena_hostile_invd`) |
-| `crates/nest-core` (NKCP v1) | **Implemented & verified** | `#![no_std]` binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B, `NkcpForensicReport` 64 B), bitwise CRC-32 IEEE, exact-length validation, host unit tests |
-| `crates/cairn-store` (Cairn v1) | **Implemented & verified (Phase 3A)** | `#![no_std]` + `#![forbid(unsafe_code)]` orthogonal COW store with shadow paging, dual A/B superblocks, double `flush()` barrier and exhaustive power-loss/torn-write test suite (bare-metal/host block-driver integration in Phase 3B) |
-| `tools/oriel-mcp` (Oriel offline + MCP) | **Implemented & verified** | Offline binary decoder (`COM2` 9 frames / 688 B), CLI JSON reporter, `FastMCP("oriel-nkcp")` server (16 MiB cap), golden fixture + live QEMU pytest suite |
+| `crates/molt-arena` (9 ASM arenas) | **Implemented & verified** | 8 bare-metal arenas validated in QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) for cooperative `/dev/kvm` symbiotic execution |
+| `crates/nest-core` (NKCP v1) | **Implemented & verified** | `#![no_std]` binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B with `FEAT_KVM_SYMBIOTIC`, `NkcpForensicReport` 64 B), bitwise CRC-32 IEEE, exact-length validation, host unit tests |
+| `crates/cairn-store` (Cairn v1) | **Implemented & verified** | `#![no_std]` + `#![forbid(unsafe_code)]` orthogonal COW store with shadow paging, dual A/B superblocks, double `flush()` barrier, 16-test power-loss/torn-write suite, and real disk backend (`FileBlockDevice`) active in `nest-host` |
+| `crates/nest-host` + `capsules/*.vellum` (Symbiotic Mode) | **Implemented & verified (Phase 3B)** | Linux `/dev/kvm` runner with race-free `SIGUSR1`/`KVM_SET_SIGNAL_MASK` Watchdog, `KVM_X86_SET_MSR_FILTER`, strict `.vellum` v1 capability parser (`#![forbid(unsafe_code)]`), `FileBlockDevice` persistence + cold remount (`Clean`), and 608 B `NKCP v1` emission |
+| `tools/oriel-mcp` (Oriel offline + MCP) | **Implemented & verified** | Offline binary decoder (`COM2` 9 frames / 688 B & `nest-host` 8 frames / 608 B), CLI JSON reporter, `FastMCP("oriel-nkcp")` server (16 MiB cap), golden fixture + live QEMU & `/dev/kvm` pytest suite |
 | Intel VT-x (`VMX` / `EPT`) & Ring 3 fallback | **Planned** | CPUID detection active; VMCS/EPT monitor not implemented yet |
-| `crates/nest-host`, `crates/eft-cli`, `Husk`, `Vellum`, `Aerie` | **Planned (empty)** | Symbiotic mode, AOT transmutation, `.vellum` manifests |
-| Oriel live streaming (bi-directional `COM2`) | **Planned** | Currently offline capture (`target/oriel-com2.bin`) |
+| `crates/eft-cli`, `Husk`, `Aerie`, bare-metal `virtio-blk` | **Planned (empty)** | AOT transmutation, package registry, sovereign block driver |
+| Oriel live streaming (bi-directional `COM2`) | **Planned** | Currently offline capture (`target/oriel-com2.bin` and `target/oriel-host.bin`) |
 
 ---
 
@@ -79,6 +80,7 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 * [02. Kaishakunin: AMD-V (SVM) Hypervisor, VMCB, NPT & APIC Watchdog](docs/wiki/02-kaishakunin-svm-y-npt.md)
 * [03. NKCP v1 Binary Protocol & Oriel Bridge (`COM2` + MCP)](docs/wiki/03-protocolo-nkcp.md)
 * [04. Cairn: Orthogonal Transactional Store (`cairn-store`)](docs/wiki/04-cairn-almacen-ortogonal.md)
+* [05. Symbiotic Mode: `nest-host`, `.vellum` Manifests & `/dev/kvm`](docs/wiki/05-nest-host-y-vellum.md)
 * [Engineering devlog](docs/devlog/)
 * [Engineering rules manual (`GEMINI.md`)](GEMINI.md)
 ---
@@ -87,27 +89,31 @@ Ermine rejects both the dogma of writing everything in assembly and the opacity 
 
 Requirements: Rust nightly with the `x86_64-unknown-none` target,
 `nasm`, `qemu-system-x86_64` with KVM (nested virtualization enabled
-for AMD-V: `kvm_amd nested=1`), Limine v8 binaries in `limine/`,
-and `uv` for the Oriel bridge.
+for AMD-V: `kvm_amd nested=1`, user in `kvm` group for `/dev/kvm`),
+Limine v8 binaries in `limine/`, and `uv` for the Oriel bridge.
 
 ```sh
-# Unit tests (host)
+# Unit & integration tests (host + /dev/kvm)
 cargo test -p nest-core --target x86_64-unknown-linux-gnu
 cargo test -p cairn-store --target x86_64-unknown-linux-gnu
+cargo test -p nest-host --target x86_64-unknown-linux-gnu
 
-# Build the bootable ISO and enforce the 32 KiB Kaishakunin budget
+# Symbiotic Mode: run 7 .vellum capsules on /dev/kvm, persist & remount Cairn, emit NKCP v1
+cargo run --release -p nest-host --target x86_64-unknown-linux-gnu
+
+# Sovereign Mode: build bootable ISO and enforce the 32 KiB Kaishakunin budget
 make iso && make size-check
-
-# Boot in QEMU/KVM: 8 arenas rescued, NKCP frames captured on COM2
 timeout 15s make run
 
-# Decode the forensic capture and run the Oriel test suite
+# Decode both forensic captures and run the Oriel test suite
 cd tools/oriel-mcp && uv run pytest -v
 uv run python -m nest_mcp_bridge.cli ../../target/oriel-com2.bin
+uv run python -m nest_mcp_bridge.cli ../../target/oriel-host.bin
 ```
 
-Expected result: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`,
-9 NKCP frames (688 bytes) on COM2, all tests green.
+Expected results:
+- Sovereign Mode: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`, 9 NKCP frames (688 bytes) on COM2, `.text + .rodata = 16 607 B`.
+- Symbiotic Mode: `[NEST-HOST] PHASE 3B OK — SYMBIOTIC MODE VERIFIED`, 8 NKCP frames (608 bytes) in `target/oriel-host.bin`, `target/cairn-host.img` remounted `Clean` (5 objects verified with CRC-32 + 2 policy denials).
 
 ### Roadmap
 
@@ -119,9 +125,8 @@ Expected result: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`,
 | 2B | NKCP v1 binary protocol + Oriel MCP bridge | ✅ Implemented & verified |
 | 2C | Hostile confinement (IOPM/MSRPM, GDT/TSS/IST, PIT calibration) | ✅ Implemented & verified |
 | 3A | Cairn orthogonal store (shadow paging, A/B superblocks) | ✅ Implemented & verified |
-| 3B | Block-device backend (virtio-blk / disk image) | 📋 Planned |
-| 3C | Symbiotic mode: `nest-host` + `.vellum` capability manifests (`/dev/kvm`) | 📋 Planned |
-| 4 | Sovereign bare-metal USB demo, IOMMU sealing, flagship arena (local LLM / DSP) | 📋 Planned |
+| 3B | Symbiotic mode: `nest-host` + `.vellum` manifests (`/dev/kvm`) + `FileBlockDevice` disk backend for Cairn | ✅ Implemented & verified |
+| 4 | Sovereign bare-metal USB demo, bare-metal block driver (`virtio-blk`/AHCI), IOMMU sealing, flagship arena | 📋 Planned |
 | — | Intel VT-x/VMX backend, Ring 3 fallback, Husk, eft, Aerie | 📋 Planned |
 
 ### License

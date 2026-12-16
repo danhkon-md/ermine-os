@@ -23,6 +23,7 @@ pub const FEAT_SVM: u32 = 1 << 0;
 pub const FEAT_NPT: u32 = 1 << 1;
 pub const FEAT_VMX: u32 = 1 << 2;
 pub const FEAT_LAPIC_WD: u32 = 1 << 3;
+pub const FEAT_KVM_SYMBIOTIC: u32 = 1 << 4;
 
 // Identificadores de arena y veredictos
 pub const ARENA_ID_CLEAN: u32 = 1;
@@ -33,6 +34,7 @@ pub const ARENA_ID_HOSTILE_CLGI: u32 = 5;
 pub const ARENA_ID_HOSTILE_IO: u32 = 6;
 pub const ARENA_ID_HOSTILE_MSR: u32 = 7;
 pub const ARENA_ID_HOSTILE_INVD: u32 = 8;
+pub const ARENA_ID_SYMBIOTIC_CLEAN: u32 = 9;
 
 pub const VERDICT_FAIL: u32 = 0;
 pub const VERDICT_RESCUED_OK: u32 = 1;
@@ -320,21 +322,17 @@ mod tests {
         };
         let mut frame = encode_boot_info(1, &info);
 
-        // 1 bit corrompido
         frame[20] ^= 0x01;
         assert_eq!(validate_frame(&frame), Err(NkcpError::CrcMismatch));
         frame[20] ^= 0x01;
 
-        // Magic inválido
         frame[0] = b'X';
         assert_eq!(validate_frame(&frame), Err(NkcpError::InvalidMagic));
         frame[0] = b'N';
 
-        // Trama truncada
         assert_eq!(validate_frame(&frame[..47]), Err(NkcpError::Truncated));
         assert_eq!(validate_frame(&frame[..10]), Err(NkcpError::Truncated));
 
-        // Bytes sobrantes tras trama válida
         let mut extended = [0u8; 49];
         extended[..48].copy_from_slice(&frame);
         extended[48] = 0xAA;

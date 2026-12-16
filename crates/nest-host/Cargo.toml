@@ -1,0 +1,10 @@
+[package]
+name = "nest-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+nest-core = { path = "../nest-core" }
+cairn-store = { path = "../cairn-store" }
+libc = "0.2"

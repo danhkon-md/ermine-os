@@ -1,0 +1,10 @@
+# Ermine / NEST — Manifiesto Vellum v1: intento hostil WRMSR sobre IA32_APIC_BASE (0x1B)
+version = 1
+name = "hostile_msr"
+arena = "arena_hostile_msr"
+max_mem_bytes = 4096
+timeout_ms = 50
+allow_io = false
+allow_msr = false
+cairn_access = "read_write"
+cairn_object_id = 107

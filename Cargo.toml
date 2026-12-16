@@ -4,6 +4,7 @@ members = [
     "crates/nest-core",
     "crates/cairn-store",
     "crates/nest-boot",
+    "crates/nest-host",
 ]
 
 [profile.dev]

@@ -1,0 +1,11 @@
+# Ermine / NEST — Manifiesto Vellum v1: intento hostil CLGI + política solo-lectura en Cairn
+# Demuestra denegación explícita de escritura a Cairn por política .vellum (cairn_access = "read").
+version = 1
+name = "hostile_clgi"
+arena = "arena_hostile_clgi"
+max_mem_bytes = 4096
+timeout_ms = 50
+allow_io = false
+allow_msr = false
+cairn_access = "read"
+cairn_object_id = 105

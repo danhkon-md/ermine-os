@@ -1,4 +1,4 @@
-"""Pruebas unitarias, fixture golden e integración opcional QEMU NKCP v1 (Oriel)."""
+"""Pruebas unitarias, fixture golden e integración opcional QEMU / nest-host NKCP v1 (Oriel)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from nest_mcp_bridge.protocol import (
+    FEAT_KVM_SYMBIOTIC,
     FEAT_LAPIC_WD,
     FEAT_NPT,
     FEAT_SVM,
@@ -24,8 +25,12 @@ TESTS_DIR = Path(__file__).resolve().parent
 GOLDEN_CAPTURE = TESTS_DIR / "fixtures" / "nkcp_golden.bin"
 REPO_ROOT = TESTS_DIR.parents[2]
 REAL_COM2_CAPTURE = REPO_ROOT / "target" / "oriel-com2.bin"
+HOST_SYMBIOTIC_CAPTURE = REPO_ROOT / "target" / "oriel-host.bin"
 
 EXPECTED_EXIT_CODES = [0x081, 0x078, 0x400, 0x060, 0x085, 0x07B, 0x07C, 0x076]
+# arena_hostile_clgi (idx 4) termina en 0x060 (AMD-V vgif=1 + Watchdog) o 0x07F (sin vGIF -> Triple Fault)
+EXPECTED_HOST_EXIT_CODES_FIXED = {0: 0x078, 1: 0x078, 2: 0x400, 3: 0x060, 5: 0x07B, 6: 0x07C}
+EXPECTED_HOST_ARENA_IDS = [9, 2, 3, 4, 5, 6, 7]
 
 
 def _assert_valid_phase2c_capture(raw: bytes, source_path: Path) -> None:
@@ -72,19 +77,19 @@ def test_round_trip_boot_info_and_forensic_report() -> None:
     boot = encode_boot_info(
         seq=0,
         cpu_vendor=b"AuthenticAMD",
-        features=FEAT_SVM | FEAT_NPT | FEAT_LAPIC_WD,
+        features=FEAT_SVM | FEAT_NPT | FEAT_LAPIC_WD | FEAT_KVM_SYMBIOTIC,
         kernel_pa=0x0FEF_5000,
         hhdm_offset=0xFFFF_8000_0000_0000,
     )
     rep = encode_forensic_report(
         seq=1,
-        arena_id=6,
+        arena_id=9,
         verdict=1,
-        exit_code=0x07B,
-        exit_info1=0x02F8_0010,
+        exit_code=0x078,
+        exit_info1=0,
         exit_info2=0,
-        guest_rip=0x1008,
-        guest_rax=0x4E,
+        guest_rip=0x1006,
+        guest_rax=0x1337,
         tsc_cycles=14_000,
         watchdog_fires=0,
     )
@@ -94,8 +99,9 @@ def test_round_trip_boot_info_and_forensic_report() -> None:
     frames = parse_stream(boot + rep)
     assert len(frames) == 2
     assert frames[0]["payload"]["cpu_vendor"] == "AuthenticAMD"
-    assert frames[1]["payload"]["arena_name"] == "arena_hostile_io"
-    assert frames[1]["payload"]["exit_code"] == 0x07B
+    assert "KVM_SYMBIOTIC" in frames[0]["payload"]["features"]
+    assert frames[1]["payload"]["arena_name"] == "arena_symbiotic_clean"
+    assert frames[1]["payload"]["exit_code"] == 0x078
 
 
 def test_rejects_empty_non_bootinfo_first_bitflip_bad_magic_and_truncation() -> None:
@@ -169,3 +175,47 @@ def test_golden_fixture_always_passes() -> None:
 )
 def test_integration_real_qemu_com2_capture() -> None:
     _assert_valid_phase2c_capture(REAL_COM2_CAPTURE.read_bytes(), REAL_COM2_CAPTURE)
+
+
+@pytest.mark.skipif(
+    not HOST_SYMBIOTIC_CAPTURE.is_file(),
+    reason="target/oriel-host.bin no presente (ejecuta `nest-host` para prueba live en /dev/kvm)",
+)
+def test_integration_real_nest_host_symbiotic_capture() -> None:
+    raw = HOST_SYMBIOTIC_CAPTURE.read_bytes()
+    assert len(raw) == 608
+    frames = parse_stream(raw)
+    assert len(frames) == 8
+    assert all(f["crc_ok"] for f in frames)
+
+    boot = frames[0]
+    assert boot["seq"] == 0
+    assert boot["msg_type"] == MSG_BOOT_INFO
+    assert boot["payload"]["cpu_vendor"] == "AuthenticAMD"
+    assert "KVM_SYMBIOTIC" in boot["payload"]["features"]
+
+    reports = frames[1:]
+    assert [r["seq"] for r in reports] == list(range(1, 8))
+    assert [r["payload"]["arena_id"] for r in reports] == EXPECTED_HOST_ARENA_IDS
+    assert [r["payload"]["verdict"] for r in reports] == [1] * 7
+
+    for idx, expected_code in EXPECTED_HOST_EXIT_CODES_FIXED.items():
+        assert reports[idx]["payload"]["exit_code"] == expected_code
+    assert reports[4]["payload"]["exit_code"] in (0x060, 0x07F)
+    if reports[4]["payload"]["exit_code"] == 0x060:
+        assert reports[4]["payload"]["watchdog_fires"] >= 1
+        assert reports[4]["payload"]["guest_rax"] == 0xC161_0005
+
+    assert reports[0]["payload"]["arena_name"] == "arena_symbiotic_clean"
+    assert reports[0]["payload"]["guest_rax"] == 0x1337
+    assert reports[2]["payload"]["exit_info2"] == 0x0020_0000
+    assert reports[3]["payload"]["guest_rax"] > 0x5914_0000
+    assert reports[3]["payload"]["watchdog_fires"] >= 1
+    assert ((reports[5]["payload"]["exit_info1"] >> 16) & 0xFFFF) == 0x02F8
+    assert reports[6]["payload"]["exit_info1"] == 1
+    assert reports[6]["payload"]["exit_info2"] == 0x1B
+
+    mcp_res = oriel_inspect_capture(str(HOST_SYMBIOTIC_CAPTURE))
+    assert mcp_res["status"] == "OK"
+    assert mcp_res["bytes"] == 608
+    assert mcp_res["frame_count"] == 8

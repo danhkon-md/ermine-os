@@ -1,0 +1,11 @@
+# Ermine / NEST — Manifiesto Vellum v1: intento hostil de I/O directo a COM2 (0x2F8)
+# Demuestra denegación total de I/O (allow_io = false) y de Cairn (cairn_access = "none").
+version = 1
+name = "hostile_io"
+arena = "arena_hostile_io"
+max_mem_bytes = 4096
+timeout_ms = 50
+allow_io = false
+allow_msr = false
+cairn_access = "none"
+cairn_object_id = 0

@@ -1,0 +1,10 @@
+# Ermine / NEST — Manifiesto Vellum v1: violación de frontera de memoria (GPA 0x200000)
+version = 1
+name = "npf_violation"
+arena = "arena_npf_violation"
+max_mem_bytes = 4096
+timeout_ms = 50
+allow_io = false
+allow_msr = false
+cairn_access = "read_write"
+cairn_object_id = 103
