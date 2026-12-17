@@ -23,3 +23,38 @@ NO VERIFICADO: equivalencia árbol GitHub desde Dell sin origin.
 - Reproducción 2 — `git archive HEAD tools/oriel-mcp` (clon limpio real de Dell `HEAD 23b3aae` con `.b64` + `.bin`, sin `target/`, aplicando `test_protocol.py` + `.venv` nuevo): `6 passed, 2 skipped in 0.96s`.
 - Reproducción 3 — workspace Dell (`cd tools/oriel-mcp && uv run pytest -v`): `7 passed, 1 skipped in 0.47s`.
 - NO VERIFICADO: contenido exacto del árbol remoto de GitHub y nueva corrida remota de GitHub Actions tras push de Diff 1b (sin `origin` en Dell).
+
+## Diff 2 — `README.md` técnico primero + clon frío Limine v8 fail-closed (2026-12-16, hakonite; cierre de 4 bloqueos DeepSeek)
+- Base local: `HEAD 542f22f` (`crates/nest-boot/`, `docs/devlog/2026-12-14.md` y `docs/agent-bus/AUDIT_VERDICT.md` sin cambios).
+- Correcciones aplicadas tras auditoría `BLOCKED` de DeepSeek:
+  1. **`scripts/fetch-limine.sh` + `Makefile` (confinamiento estricto de `LIMINE_DIR`):**
+     - `REPO_ROOT` (`pwd -P`) y `TMP_BASE` (`realpath -m -- "${TMPDIR:-/tmp}"`); `LIMINE_DIR` validado con `realpath -m` vs `realpath -m -s` rechazando vacío, segmentos `..`, symlinks (propios y de componentes padre), archivos regulares, `/`, `$HOME`, `$REPO_ROOT`, `$TMP_BASE` y cualquier ruta fuera de la lista blanca estricta (`<repo>/limine` o `<TMP_BASE>/ermine-limine-*`).
+     - Sin `rm -rf` amplio: `cleanup` solo elimina `$STAGING` bajo `<TMP_BASE>/ermine-limine-staging-*`; `--force` solo reemplaza si el destino en lista blanca contiene el marcador regular `.ermine-limine-managed` con valor exacto `ERMINE_LIMINE_MANAGED=v8.7.0-binary`.
+     - `Makefile` cita todas las expansiones `"$(LIMINE_DIR)"`, `"$(ISO_ROOT)"`, `"$(ISO_OUT)"`, `"$(COM2_OUT)"` y usa `cp --` / `rm -f --`.
+  2. **Gate del binario host `limine` (`scripts/fetch-limine.sh` + `Makefile`):**
+     - Al instalar compila `make -C "$STAGING/limine" CFLAGS="-O2 -pipe" limine` (determinista sin `-g`), graba `.ermine-limine-managed` y `.ermine-limine-host.sha256`.
+     - `--verify-only` (invocado automáticamente por `make iso`) verifica commit + 7 SHA-256 upstream + archivo regular/ejecutable `limine` + formato y `sha256sum -c .ermine-limine-host.sha256` + **recompilación fresca en staging desde los 3 fuentes verificados (`limine.c`, `limine-bios-hdd.h`, `Makefile`) con comparación byte a byte `cmp -s`** (detecta corrupción y sustitución incluso si también falsifican `.ermine-limine-host.sha256`).
+     - `./limine/` local (gitignored) fue regenerado limpiamente con `./scripts/fetch-limine.sh` para llevar marcador y `.ermine-limine-host.sha256`.
+  3. **`README.md` CI remoto honesto:** sección 1 declara literalmente que el `3/3` en commit público `9f2131d` fue **reported by Anko** y está **`NO VERIFICADO`** desde el clon local `hakonite` (sin remoto `origin`).
+  4. **`README.md` Path A separado:** **Path A1** = Linux `x86_64` / CI runner completo (con `eft-cli` marcado explícitamente Linux-only); **Path A2** = subconjunto portable (`nest-core`, `cairn-store`, `oriel-mcp`) para hosts no-Linux marcado explícitamente **`NO VERIFICADO`** en hardware no-Linux.
+- Evidencia literal de pruebas negativas y positivas en `hakonite`:
+  - `bash -n scripts/fetch-limine.sh`: `SYNTAX OK`.
+  - Neg 1 (`LIMINE_DIR="$HOME" ... --force`): `ERROR: LIMINE_DIR prohibido: '/home/danko'` (`exit=2`).
+  - Neg 2 (`LIMINE_DIR="$PWD" ... --force`): `ERROR: LIMINE_DIR prohibido: '/home/danko/dev/ermine-os'` (`exit=2`).
+  - Neg 3 (`LIMINE_DIR="$PWD/scripts" ... --force`): `ERROR: LIMINE_DIR fuera de la lista blanca permitida ...` (`exit=2`).
+  - Neg 4 (`LIMINE_DIR="$PWD/README.md" ... --force`): `ERROR: LIMINE_DIR existe y no es un directorio ...` (`exit=2`).
+  - Neg 5 (symlink directo y padre bajo `/tmp/ermine-limine-symtest.*`): rechazados (`direct_sym_exit=2`, `parent_sym_exit=2`).
+  - Neg 6 (`$PWD/../ermine-os/limine` y `/tmp/ermine-limine-a/../ermine-limine-b`): `ERROR: LIMINE_DIR no puede contener segmentos '..'` (`dotdot_repo_exit=2`, `dotdot_tmp_exit=2`).
+  - Neg 7 (`/tmp/other-dir-not-allowed`): fuera de lista blanca (`outside_tmp_exit=2`).
+  - Neg 8 (`./limine` pre-existente sin marcador ni `.ermine-limine-host.sha256`): `--force` rechazado (`no_marker_force_exit=1`, sin borrar nada); `--verify-only` rechazado (`no_sha_verify_exit=1`).
+  - Pos 1 y 2 (clon frío en `/tmp/ermine-limine-suite.*/limine` + `--verify-only` + `--force` con marcador válido): `fetch_exit=0`, `verify_exit=0`, `force_managed_exit=0`.
+  - Neg 9 (binario host `limine` corrompido 1 bit): `limine: FAILED` (`corrupt_bin_verify_exit=1`; `make iso` falla con `corrupt_bin_iso_exit=2`).
+  - Neg 10 (binario host `limine` sustituido por `/bin/true` + `.ermine-limine-host.sha256` falsificado): pasa `sha256sum -c` pero falla en recompilación staging (`[fetch-limine] FAIL: el binario host '.../limine' no coincide con la compilación verificada desde limine.c`, `forged_bin_verify_exit=1`, `forged_bin_iso_exit=2`).
+  - Neg 11 (`limine-bios.sys` corrompido 1 bit en `make iso`): `limine-bios.sys: FAILED` (`corrupt_sys_iso_exit=2`).
+  - Neg 12 (`make iso LIMINE_DIR=/tmp/ermine-limine-does-not-exist`): `[ISO] ERROR: falta ...` (`missing_iso_exit=2`).
+  - Flujo final en repo (`./scripts/fetch-limine.sh` en `./limine` gitignored + `--verify-only` + `make iso && make size-check`): `VERIFY OK` (7 SHA-256 + binario host), `ISO image produced: 1916 sectors`, `Limine BIOS stages installed successfully!`, `[SIZE-CHECK] .text=13199 B, .rodata=3408 B, total=16607 B (budget=32768 B) — PASS (50.7%)`.
+  - `rg -in "seguro|inmune|indestructible|garantiza|100%|microsegund|corrupci.n cero|sin corrupci" README.md`: `(0 matches)`.
+- NO VERIFICADO:
+  - Ejecución remota de GitHub Actions y commit público `9f2131d` directamente desde Dell (reportado por Anko; sin remoto `origin` en `hakonite`).
+  - Ejecución de Path A2 en un host físico no-Linux (macOS/Windows).
+  - Edición manual de la descripción del repositorio en GitHub ("targeting sealed") — corresponde a Anko.

@@ -2,124 +2,126 @@
 
 <p align="center">
   <strong>Shed the OS.</strong><br />
-  An amphibious post-Unix operating system and co-kernel, built in <code>ASM + Rust no_std</code> for the era of direct silicon and autonomous agents.
+  Post-Unix x86_64 hypervisor micro-monitor, orthogonal COW store, and symbiotic KVM capsule runtime in <code>ASM + Rust</code>.
 </p>
 
 ---
 
-## Manifesto
+## 1. What Ermine / NEST is (Current State: Phase 4A)
 
-### 1. The end of the fossil inheritance
-Modern operating systems carry more than fifty years of decisions made for teletypes, slow disks, and humans typing plain text. Every new layer tries to disguise the fragility of the one before it: mutable directory trees, 1970s permissions, ambiguous text pipes, and millions of lines of code standing between your software and the processor.
+Ermine / NEST splits execution across two complementary planes:
+* **Sovereign plane (`crates/nest-boot`, `#![no_std]` + x86_64 ASM):** Limine v8 higher-half micro-monitor (*Kaishakunin*) for AMD-V (`SVM` + 4-level `NPT`), own 64-bit GDT/TSS/IST, 34-gate IDT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), IOPM (12 KiB) + MSRPM (8 KiB), and binary forensic telemetry (`NKCP v1`) over `COM2`.
+* **Symbiotic Linux plane (`crates/nest-host`, `crates/eft-cli`, Linux `std`):** executes `.nest` v1 binary capsules under `/dev/kvm` governed by declarative `.vellum` v1 manifests, persists reports in real disk-backed `cairn-store` volumes (`FileBlockDevice`), and exports `NKCP v1` captures decoded by `tools/oriel-mcp`.
 
-When an artificial intelligence tries to operate on that terrain, it has to pretend to be a human reading strings in Bash and praying that one error does not corrupt the system.
+### CI & Hardware Evidence
 
-**Ermine does not patch Unix. It sheds its skin.**
-
----
-
-### 2. Four architectural principles
-
-#### I. Amphibious nature: from symbiotic to sovereign
-A new system fails if it forces you to abandon the environment where you already work. Ermine is born amphibious:
-* **Symbiotic mode:** runs alongside your current system (Linux `/dev/kvm`, macOS `Hypervisor.framework`, Windows `WHPX`), executing isolated, reproducible portable `.nest` capsules.
-* **Sovereign mode:** boots on bare metal (`x86_64` via **Limine v8**) with hardware virtualization support (**AMD-V / SVM**, **Intel VT-x / VMX**) and controlled degradation to Ring 3 on legacy hardware.
-
-#### II. The Seppuku Protocol (`Molt` + `Kaishakunin`)
-The best operating system is the one that knows how to step aside. When a workload needs direct access to the silicon, **Molt** temporarily abdicates control and hands the machine over to the execution arena.
-
-Beneath it remains a single immutable watcher: the **Kaishakunin**, a hypervisor micro-monitor whose executable code and read-only data (`.text + .rodata`, currently `16 607 B`) stay strictly below a **32 KiB** budget enforced by `make size-check`. That budget bounds code and read-only data size, not the total trusted surface (TCB): the measured ELF mutable RAM surface is `.data = 4 B` + `.bss = 98 304 B` (96 KiB covering IOPM 12 KiB, MSRPM 8 KiB, IST stacks 16 KiB, NPT/APIC page tables 28 KiB, VMCBs/HSAVE/ARENA/IDT 20 KiB, small statics 178 B, and 12 110 B of 4 KiB alignment padding; total loadable ELF = `115 147 B`, see [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable)). Faults that intercept immediately (nested page faults, denied I/O or MSR access, hostile instructions) cut the arena on the intercept; a pure infinite loop is cut by the calibrated **50 ms** watchdog. In both cases the *Kaishakunin* extracts the forensic register report and restores the clean state.
-
-#### III. Orthogonal, reversible state (`Cairn`)
-In **NEST** there are no inherited paths (`/etc`, `/var`). **Cairn** stores state orthogonally through *shadow paging* and dual A/B superblocks, with double `flush()` barriers between index and superblock writes. Within its tested failure model — power loss or torn writes at any write step, assuming the block device honours `flush()`/`sync_all()` ordering — a transaction recovers as either the previous or the new generation, never a half-finished state; this is exercised by a 20-test power-loss/torn-write suite. Rolling back one generation (`G → G+1`, monotonic) is a structural property of the store, not an optional feature of each program. CRC-32 checksums detect accidental corruption; they are not cryptographic authenticity.
-
-#### IV. Agent-native (`Oriel` + `NKCP` + `Vellum`)
-AI is not an accessory bolted on top of a terminal; it is a first-class citizen under deterministic control.
-* **Oriel** exposes a direct binary channel (**NKCP**) and an **MCP** bridge to inspect telemetry, run destructive tests, and audit faults without parsing ambiguous text.
-* **Vellum** defines, through `.vellum` manifests, exactly which capabilities each arena or agent receives. No process and no model has implicit permissions.
+* **Public GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** defines 3 jobs (`rust-host-and-nostd`, `oriel-mcp`, `kaishakunin-size-check`) on GitHub-hosted `ubuntu-latest` runners. Green `3/3` execution on public commit `9f2131d` was **reported by Anko** (`NO VERIFICADO` directly from the local `hakonite` clone, which has no `origin` remote). CI tests Linux host unit suites, bare-metal `#![no_std]` compilation of `cairn-store`, Oriel golden fixture tests (`.b64`), and the `nest-boot` 32 KiB `.text + .rodata` budget — it does **not** claim AMD-V / KVM execution on GitHub runners.
+* **Measured Kaishakunin ELF (`target/x86_64-unknown-none/release/nest-boot`, `readelf`/`size`/`nm` on `hakonite`):**
+  * Code + read-only budget (`make size-check`): **`.text = 13 199 B` + `.rodata = 3 408 B` = `16 607 B`** (`50.7%` of the `32 768 B` budget).
+  * Mutable RAM surface (separate from the 32 KiB code budget): **`.data = 4 B` + `.bss = 98 304 B` = `98 308 B`** (`115 147 B` total loadable ELF including `216 B` `.limine_requests` and `16 B` `.got`; full symbol breakdown in [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable)).
+* **Hardware-verified runs on AMD-V Linux host (`hakonite`, QEMU/KVM nested AMD-V + `/dev/kvm`):**
+  * Sovereign mode: 8/8 hostile & clean ASM arenas rescued, 9 `NKCP v1` frames (`688 B`) on `COM2`.
+  * Symbiotic mode: 7/7 `.vellum` capsules rescued on `/dev/kvm`, 8 `NKCP v1` frames (`608 B`), Cairn cold remount `Clean`.
+  * `eft` CLI + Cairn rollback: `.nest` v1 pack/verify/inspect/run (`128 B` `NKCP v1` verified by Oriel) + 20-test Cairn power-loss/torn-write/rollback suite.
 
 ---
 
-### 3. Silicon discipline: a strict hybrid architecture
+## 2. Implementation Matrix (Real vs Planned)
 
-Ermine rejects both the dogma of writing everything in assembly and the opacity of hiding the hardware behind heavy layers:
-
-* **Pure assembly (`.S`):** reserved strictly for the processor's physical boundary (`crates/nest-boot/src/arch/` and minimal arenas in `crates/molt-arena/`): `VMRUN`/`VMLAUNCH` trampolines, GDT/IDT tables, ISR/NMI routines, and bare-metal tests auditable instruction by instruction.
-* **Rust `#![no_std]` (`nightly`, `x86_64-unknown-none`):** all kernel and storage core logic (`nest-boot`, `nest-core`, `cairn-store`), `VMCB`/`VMCS` structures, nested page tables (`NPT`/`EPT`), and the `NKCP` binary protocol. Host-side symbiotic tools (`nest-host`, `eft-cli`) are Linux `std` crates.
-* **Clean boundary (`Husk` + `eft`):** the kernel keeps **zero POSIX contamination**. All compatibility with existing software (`.wasm`, `.deb`, `.exe`) is transmuted *Ahead-Of-Time* (AOT) exclusively at the boundary.
-
----
-
-### 4. Current Implementation Status (Phase 4A)
-
-| Subsystem / Crate | Status | Details |
+| Subsystem / Target | Status | Scope & Limits |
 |---|---|---|
-| `crates/nest-boot` (AMD-V / SVM + NPT) | **Implemented & verified** | Limine v8 higher-half, own 64-bit GDT/TSS (`IST1`/`IST2`), 34-gate IDT (`0..31` + `0x40` + `0xFF`), `HOST_VMCB` preserving `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, 4-level NPT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), `LAPIC IRR` clean drain; `.text + .rodata = 16 607 B` (`< 32 KiB` via `make size-check`), mutable ELF `.data + .bss = 98 308 B` (total loadable ELF `115 147 B`) |
-| `crates/molt-arena` (9 ASM arenas) | **Implemented & verified** | 8 bare-metal arenas validated in QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) for cooperative `/dev/kvm` symbiotic execution |
-| `crates/nest-core` (NKCP v1 + CRC-32) | **Implemented & verified** | `#![no_std]` binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B with `FEAT_KVM_SYMBIOTIC`, `NkcpForensicReport` 64 B), bitwise & streaming 4 KiB CRC-32 IEEE, exact-length validation |
-| `crates/cairn-store` (Cairn v1 + Rollback) | **Implemented & verified** | `#![no_std]` + `#![forbid(unsafe_code)]` orthogonal COW store with shadow paging, dual A/B superblocks, double `flush()` barrier, 1-step monotonic A/B `rollback_to_previous_slot()` (`G → G+1`), 20-test power-loss/torn-write suite, and real disk backend (`FileBlockDevice`) |
-| `crates/nest-host` + `capsules/*.vellum` (Symbiotic Mode) | **Implemented & verified** | Linux `/dev/kvm` runner with race-free `SIGUSR1`/`KVM_SET_SIGNAL_MASK` Watchdog, `KVM_X86_SET_MSR_FILTER`, strict `.vellum` v1 capability parser (`#![forbid(unsafe_code)]`), arbitrary payload runner (`run_capsule_payload`), `FileBlockDevice` persistence + cold remount, and `NKCP v1` emission |
-| `crates/eft-cli` (`eft` + `.nest` v1) | **Implemented & verified (Phase 4A)** | `#![forbid(unsafe_code)]` CLI (`pack`, `verify`, `inspect`, `run`, `cairn init/inspect/rollback`), 64-byte `.nest` v1 binary container with anti-DoS metadata cap (`16 842 816 B`), `--force` overwrite guards, `--json`, deterministic exit codes (`0/2/3/4/5`) and 128 B `NKCP v1` export. *(Note: `.nest` v1 CRC-32 checksums detect accidental corruption/truncation, NOT cryptographic authenticity; zero direct external deps, inherits `libc` transitively via `nest-host`.)* |
-| `tools/oriel-mcp` (Oriel offline + MCP) | **Implemented & verified** | Offline binary decoder (`COM2` 688 B, `nest-host` 608 B, `eft run` 128 B, custom `arena_id >= 10`), CLI JSON reporter, `FastMCP("oriel-nkcp")` server (16 MiB cap), golden fixture + pytest suite (8/8) |
-| Intel VT-x (`VMX` / `EPT`) & Ring 3 fallback | **Planned** | CPUID detection active; VMCS/EPT monitor not implemented yet |
-| `Husk`, `Aerie`, bare-metal `virtio-blk`, Oriel live | **Planned (empty)** | AOT transmutation, package registry, sovereign block driver, bi-directional `COM2` |
+| `crates/nest-boot` (AMD-V / SVM + NPT) | **Implemented & verified** | Limine v8 higher-half, 64-bit GDT/TSS (`IST1`/`IST2`), 34-gate IDT, `HOST_VMCB` preserving `TR`, IOPM (12 KiB) + MSRPM (8 KiB) `0xFF`, 4-level NPT, PIT Ch2-calibrated `50 ms` LAPIC Watchdog, `LAPIC IRR` drain; `.text + .rodata = 16 607 B`, `.data + .bss = 98 308 B` |
+| `crates/molt-arena` (9 ASM arenas) | **Implemented & verified** | 8 bare-metal AMD-V arenas validated in QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) for `/dev/kvm` |
+| `crates/nest-core` (`#![no_std]`, NKCP v1) | **Implemented & verified** | Binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B, `NkcpForensicReport` 64 B), bitwise & 4 KiB streaming CRC-32 IEEE (non-cryptographic), exact-length validation |
+| `crates/cairn-store` (`#![no_std]`, Cairn v1) | **Implemented & verified** | `#![forbid(unsafe_code)]` COW orthogonal store, shadow paging, dual A/B superblocks, double `flush()` barrier, 1-step monotonic A/B `rollback_to_previous_slot()` (`G → G+1`), 20-test power-loss/torn-write suite |
+| `crates/nest-host` + `capsules/*.vellum` (Linux `/dev/kvm`) | **Implemented & verified** | Linux `std` crate; race-free `SIGUSR1`/`KVM_SET_SIGNAL_MASK` Watchdog, `KVM_X86_SET_MSR_FILTER`, `#![forbid(unsafe_code)]` `.vellum` v1 parser, `FileBlockDevice` (`create_new` atomic, no `flock` yet), `run_capsule_payload()`, `allow_io=true` and bare-metal-only IDs `1`/`8` explicitly rejected |
+| `crates/eft-cli` (`eft` + `.nest` v1) | **Implemented & verified** | Linux `std` crate (`#![forbid(unsafe_code)]`, zero direct external deps, inherits `libc` transitively via `nest-host`); `pack`/`verify`/`inspect`/`run`/`cairn init,inspect,rollback`; 64 B `.nest` v1 header, anti-DoS cap (`16 842 816 B`) + `O_NONBLOCK` FIFO guard, `--force` overwrite guards, `--json`, exit codes `0/2/3/4/5`. *CRC-32 detects accidental corruption/truncation, not cryptographic authenticity.* |
+| `tools/oriel-mcp` (Oriel offline + MCP) | **Implemented & verified** | Offline `NKCP v1` decoder (`688 B` COM2, `608 B` host, `128 B` `eft run`, `custom_arena_<id>` for `>= 10`), `FastMCP("oriel-nkcp")` server, hermetic `.b64` golden fixture + `pytest` |
+| **Oriel Live** (`tools/oriel-mcp` live bridge) | **Planned (Phase 4B)** | Confined path guard, `flock` coordination, host `sha256` grants anti-*confused-deputy*, named halt causes, non-destructive defaults |
+| macOS `Hypervisor.framework` (`HVF`) & Windows `WHPX` | **Planned (not implemented)** | Symbiotic mode currently implements Linux `/dev/kvm` only |
+| Intel VT-x (`VMX`/`EPT`) & Ring 3 fallback | **Planned (not implemented)** | CPUID detection only; no VMCS/EPT monitor yet |
+| Bare-metal USB demo, `virtio-blk`/AHCI, IOMMU, `Husk`, `Aerie` | **Planned (not implemented)** | Scheduled after Phase 4B (`Oriel Live`) |
 
 ---
 
-### 5. Steel rules of the project
+## 3. Build & Test from a Cold Clone
 
-1. **Code-size budget:** the *Kaishakunin* executable and constants (`.text + .rodata`, currently `16 607 B`) must remain below **32 KiB** (enforced via `make size-check`). This bounds code/constants size, not the total TCB; mutable RAM (`.data = 4 B`, `.bss = 98 304 B`) and loadable metadata (`232 B`) are measured and documented separately in [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable).
-2. **Zero POSIX in the kernel:** `fork`, Unix paths, and UID/GID models never enter `nest-core`, `nest-boot`, or `cairn-store`.
-3. **Verifiable evidence:** every advance is validated on QEMU/KVM and real hardware with literal outputs, audited ELF sizes (`cargo size`), and a chronological record in [`docs/devlog/`](docs/devlog/).
-4. **Reversibility first:** failing must be cheap, immediate, and harmless.
+Pick the path that matches your machine. A fresh clone of this repository does **not** ship `./limine/` binaries (`limine/` is gitignored) or `target/` artifacts.
 
----
+### Path A1 — Linux `x86_64` / CI runner (full CI scope, no `/dev/kvm`, no Limine)
 
-### Documentation and devlog
-
-* [02. Kaishakunin: AMD-V (SVM) Hypervisor, VMCB, NPT & APIC Watchdog](docs/wiki/02-kaishakunin-svm-y-npt.md)
-* [03. NKCP v1 Binary Protocol & Oriel Bridge (`COM2` + MCP)](docs/wiki/03-protocolo-nkcp.md)
-* [04. Cairn: Orthogonal Transactional Store (`cairn-store`)](docs/wiki/04-cairn-almacen-ortogonal.md)
-* [05. Symbiotic Mode: `nest-host`, `.vellum` Manifests & `/dev/kvm`](docs/wiki/05-nest-host-y-vellum.md)
-* [06. `eft-cli`, `.nest` v1 Capsules & COW Rollback](docs/wiki/06-eft-y-capsulas-nest.md)
-* [Engineering devlog](docs/devlog/)
-* [Engineering rules manual (`GEMINI.md`)](GEMINI.md)
----
-
-### Build and test (reproducible)
-
-Requirements: Rust nightly with the `x86_64-unknown-none` target,
-`nasm`, `qemu-system-x86_64` with KVM (nested virtualization enabled
-for AMD-V: `kvm_amd nested=1`, user in `kvm` group for `/dev/kvm`),
-Limine v8 binaries in `limine/`, and `uv` for the Oriel bridge.
+Requirements: Linux `x86_64`, Rust `stable` + `nightly` with target `x86_64-unknown-none`, `nasm`, GNU `binutils` (`size`), and `uv` (Python `>= 3.11`).
 
 ```sh
-# Unit & integration tests (host + /dev/kvm + bare-metal no_std check)
+# 1. Host unit tests & no_std check (no /dev/kvm required; eft-cli is Linux-only)
 cargo test -p nest-core --target x86_64-unknown-linux-gnu
 cargo test -p cairn-store --target x86_64-unknown-linux-gnu
 cargo +nightly check -p cairn-store --target x86_64-unknown-none
+cargo test -p eft-cli --target x86_64-unknown-linux-gnu -- --skip integration_eft_
+
+# 2. Oriel MCP decoder & hermetic golden fixture (.b64)
+(cd tools/oriel-mcp && uv sync --frozen --python 3.13 && uv run pytest -v)
+
+# 3. Build Kaishakunin ELF and check the 32 KiB .text + .rodata budget
+cargo +nightly build --release -p nest-boot
+size -A target/x86_64-unknown-none/release/nest-boot
+```
+
+### Path A2 — Non-Linux host subset (`nest-core`, `cairn-store`, `oriel-mcp` — `NO VERIFICADO` on non-Linux hosts)
+
+`crates/nest-host` and `crates/eft-cli` are **Linux-only** (`x86_64-unknown-linux-gnu`). On non-Linux hosts (e.g. macOS), only the platform-independent subset is expected to run using your native host target (this path is **`NO VERIFICADO`** on physical macOS/Windows hardware):
+
+```sh
+HOST_TARGET="$(rustc -vV | awk '/host:/ {print $2}')"
+cargo test -p nest-core --target "$HOST_TARGET"
+cargo test -p cairn-store --target "$HOST_TARGET"
+(cd tools/oriel-mcp && uv sync --frozen --python 3.13 && uv run pytest -v)
+```
+
+### Path B — Linux `x86_64` host with `/dev/kvm` (Symbiotic Mode)
+
+Requirements: Path A1 + read/write access to `/dev/kvm` (user in `kvm` group).
+
+```sh
+# Full symbiotic + KVM integration tests
 cargo test -p nest-host --target x86_64-unknown-linux-gnu
 cargo test -p eft-cli --target x86_64-unknown-linux-gnu
 
-# Symbiotic Mode: run 7 .vellum capsules on /dev/kvm, persist & remount Cairn, emit NKCP v1
+# Execute all 7 .vellum capsules on /dev/kvm, persist & cold-remount Cairn, emit 608 B NKCP v1
 cargo run --release -p nest-host --target x86_64-unknown-linux-gnu
 
-# Sovereign Mode: build bootable ISO and enforce the 32 KiB Kaishakunin budget
-make iso && make size-check
-timeout 15s make run
-
-# Decode forensic captures and run the Oriel test suite
-cd tools/oriel-mcp && uv run pytest -v
-uv run python -m nest_mcp_bridge.cli ../../target/oriel-com2.bin
-uv run python -m nest_mcp_bridge.cli ../../target/oriel-host.bin
+# Decode the host capture with Oriel
+(cd tools/oriel-mcp && uv run python -m nest_mcp_bridge.cli ../../target/oriel-host.bin)
 ```
 
-Expected results:
-- Sovereign Mode: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`, 9 NKCP frames (688 bytes) on COM2, `.text + .rodata = 16 607 B` (`.data + .bss = 98 308 B`).
-- Symbiotic Mode: `[NEST-HOST] PHASE 3B OK — SYMBIOTIC MODE VERIFIED`, 8 NKCP frames (608 bytes) in `target/oriel-host.bin`, `target/cairn-host.img` remounted `Clean`.
-- `eft` CLI: `.nest` v1 pack/verify/inspect/run (128 B NKCP export verified by Oriel) + atomic A/B Cairn rollback (`G → G+1`).
+Expected result: `[NEST-HOST] PHASE 3B OK — SYMBIOTIC MODE VERIFIED`, `target/oriel-host.bin` (`608 B`, 8 frames), `target/cairn-host.img` remounted `Clean`.
 
-### Roadmap
+### Path C — Linux `x86_64` host with nested AMD-V (`kvm_amd nested=1`) + Limine v8 (Sovereign Mode in QEMU)
+
+Requirements: Path B + `qemu-system-x86_64`, `xorriso`, `gcc`/`make` (for compiling `./limine/limine`), and `/sys/module/kvm_amd/parameters/nested == 1`.
+
+**Step 1 — Fetch and verify Limine `v8.7.0-binary` (fail-closed SHA-256):**
+`make iso` runs `./scripts/fetch-limine.sh --verify-only` automatically and aborts fail-closed if `./limine/` is missing, tampered, or if the host binary `./limine/limine` does not match a fresh build from the verified `limine.c`. On a cold clone, run:
+
+```sh
+./scripts/fetch-limine.sh
+```
+
+[`scripts/fetch-limine.sh`](scripts/fetch-limine.sh) restricts `LIMINE_DIR` to `./limine` inside the repository (or an explicit temporary path under `${TMPDIR:-/tmp}/ermine-limine-*`, rejecting `..`, symlinks, files, `$HOME`, and repo root/subdirectories), clones `limine-bootloader/limine` (`v8.7.0-binary`) into a temporary staging directory, verifies the exact commit SHA (`aad3edd370955449717a334f0289dee10e2c5f01`) and the SHA-256 of all 7 upstream files (`limine-bios.sys`, `limine-bios-cd.bin`, `limine-uefi-cd.bin`, `BOOTX64.EFI`, `limine.c`, `limine-bios-hdd.h`, `Makefile`) **fail-closed before compiling** `./limine/limine` (`CFLAGS="-O2 -pipe"`), records `.ermine-limine-host.sha256` and `.ermine-limine-managed`, and installs into `./limine/` only if every check passes. To re-verify an existing `./limine/` (upstream SHA-256 + `.ermine-limine-host.sha256` + byte-for-byte comparison against a fresh staging build of `limine.c`): `./scripts/fetch-limine.sh --verify-only`.
+
+**Step 2 — Build ISO, enforce budget, boot in QEMU/KVM, and decode `COM2`:**
+
+```sh
+make iso && make size-check
+timeout 15s make run
+(cd tools/oriel-mcp && uv run python -m nest_mcp_bridge.cli ../../target/oriel-com2.bin)
+```
+
+Expected result: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`, 9 `NKCP v1` frames (`688 B`) in `target/oriel-com2.bin`, `.text + .rodata = 16 607 B` (`.data + .bss = 98 308 B`).
+
+---
+
+## 4. Roadmap
 
 | Phase | Scope | State |
 |---|---|---|
@@ -129,17 +131,69 @@ Expected results:
 | 2B | NKCP v1 binary protocol + Oriel MCP bridge | ✅ Implemented & verified |
 | 2C | Hostile confinement (IOPM/MSRPM, GDT/TSS/IST, PIT calibration) | ✅ Implemented & verified |
 | 3A | Cairn orthogonal store (shadow paging, A/B superblocks) | ✅ Implemented & verified |
-| 3B | Symbiotic mode: `nest-host` + `.vellum` manifests (`/dev/kvm`) + `FileBlockDevice` disk backend for Cairn | ✅ Implemented & verified |
+| 3B | Symbiotic Linux mode: `nest-host` + `.vellum` (`/dev/kvm`) + `FileBlockDevice` | ✅ Implemented & verified |
 | 4A | `eft-cli` (`.nest` v1 capsule manager + Cairn monotonic A/B COW rollback) | ✅ Implemented & verified |
-| 4B | Sovereign bare-metal USB demo, bare-metal block driver (`virtio-blk`/AHCI), IOMMU sealing, flagship arena | 📋 Planned |
-| — | Intel VT-x/VMX backend, Ring 3 fallback, Husk, Aerie | 📋 Planned |
+| **4B** | **Oriel Live** (live MCP bridge over `eft`/Cairn, host `sha256` grants, `flock`, named halt causes, non-destructive defaults) | 📋 Next / Planned |
+| 5+ | Sovereign bare-metal USB demo, bare-metal block driver (`virtio-blk`/AHCI), IOMMU sealing, flagship arena | 📋 Planned |
+| — | Intel VT-x/VMX backend, Ring 3 fallback, macOS `HVF`, Windows `WHPX`, `Husk`, `Aerie` | 📋 Planned |
 
-### License
+---
 
-Dual-licensed under [MIT](LICENSE-MIT) or
-[Apache-2.0](LICENSE-APACHE), at your option.
+## 5. Documentation & Engineering Rules
 
-### Contributors
+### Technical Wiki & Logs
+* [02. Kaishakunin: AMD-V (SVM) Hypervisor, VMCB, NPT, APIC Watchdog & Measured ELF Surface](docs/wiki/02-kaishakunin-svm-y-npt.md)
+* [03. NKCP v1 Binary Protocol & Oriel Bridge (`COM2` + MCP)](docs/wiki/03-protocolo-nkcp.md)
+* [04. Cairn: Orthogonal Transactional Store (`cairn-store`)](docs/wiki/04-cairn-almacen-ortogonal.md)
+* [05. Symbiotic Mode: `nest-host`, `.vellum` Manifests & `/dev/kvm`](docs/wiki/05-nest-host-y-vellum.md)
+* [06. `eft-cli`, `.nest` v1 Capsules & COW Rollback](docs/wiki/06-eft-y-capsulas-nest.md)
+* [Engineering devlog](docs/devlog/)
+* [Engineering rules (`GEMINI.md`)](GEMINI.md) · [Multi-agent coordination (`AGENTS.md`)](AGENTS.md)
 
-Built by a human-directed team of AI agents — see
-[CONTRIBUTORS.md](CONTRIBUTORS.md).
+### Steel Rules
+1. **Code-size budget:** the *Kaishakunin* executable and constants (`.text + .rodata`, currently `16 607 B`) must remain below **32 KiB** (enforced via `make size-check` and CI). This bounds code/constants size, not total TCB; mutable RAM (`.data = 4 B`, `.bss = 98 304 B`) and loadable metadata (`232 B`) are measured separately in [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable).
+2. **Zero POSIX in the kernel:** `fork`, Unix paths, and UID/GID models never enter `nest-core`, `nest-boot`, or `cairn-store`.
+3. **Verifiable evidence:** every claim maps to reproducible commands, audited ELF sizes, and literal logs in [`docs/devlog/`](docs/devlog/).
+4. **Reversibility first:** failing must be cheap, immediate, and harmless.
+
+---
+
+## 6. Vision & Manifesto
+
+### The end of the fossil inheritance
+Modern operating systems carry more than fifty years of decisions made for teletypes, slow disks, and humans typing plain text. Every new layer tries to disguise the fragility of the one before it: mutable directory trees, 1970s permissions, ambiguous text pipes, and millions of lines of code standing between your software and the processor.
+
+When an artificial intelligence tries to operate on that terrain, it has to pretend to be a human reading strings in Bash and praying that one error does not corrupt the system.
+
+**Ermine does not patch Unix. It sheds its skin.**
+
+### Four architectural principles
+
+#### I. Amphibious nature: from symbiotic to sovereign
+* **Symbiotic mode:** runs alongside a host OS — implemented today on Linux `/dev/kvm`, with macOS `Hypervisor.framework` (`HVF`) and Windows `WHPX` planned (not yet implemented) — executing isolated, reproducible portable `.nest` capsules.
+* **Sovereign mode:** boots on bare metal (`x86_64` via **Limine v8**) with hardware virtualization support (AMD-V / SVM implemented; Intel VT-x / VMX and Ring 3 degradation planned).
+
+#### II. The Seppuku Protocol (`Molt` + `Kaishakunin`)
+The best operating system is the one that knows how to step aside. When a workload needs direct access to the silicon, **Molt** temporarily abdicates control and hands the machine over to the execution arena.
+
+Beneath it remains a single watcher: the **Kaishakunin**, whose executable code and read-only data (`.text + .rodata`, `16 607 B`) stay below a **32 KiB** budget while mutable RAM structures (`.data + .bss = 98 308 B`) are accounted separately. Faults that intercept immediately (nested page faults, denied I/O or MSR access, hostile instructions) cut the arena on the intercept; a pure infinite loop is cut by the calibrated **50 ms** watchdog. In both cases the *Kaishakunin* extracts the forensic register report and restores the clean state.
+
+#### III. Orthogonal, reversible state (`Cairn`)
+In **NEST** there are no inherited paths (`/etc`, `/var`). **Cairn** stores state orthogonally through *shadow paging* and dual A/B superblocks, with double `flush()` barriers between index and superblock writes. Within its tested failure model — power loss or torn writes at any write step, assuming the block device honours `flush()`/`sync_all()` ordering — a transaction recovers as either the previous or the new generation, never a half-finished state; this is exercised by a 20-test power-loss/torn-write suite. Rolling back one generation (`G → G+1`, monotonic) is a structural property of the store, not an optional feature of each program. CRC-32 checksums detect accidental corruption; they are not cryptographic authenticity.
+
+#### IV. Agent-native (`Oriel` + `NKCP` + `Vellum`)
+AI is not an accessory bolted on top of a terminal; it is a first-class citizen under deterministic control.
+* **Oriel** exposes a direct binary channel (**NKCP**) and an **MCP** bridge to inspect telemetry and audit faults without parsing ambiguous text.
+* **Vellum** defines, through `.vellum` manifests, explicit capabilities for each arena.
+
+### Silicon discipline: a strict hybrid architecture
+* **Pure assembly (`.S`):** reserved strictly for the processor's physical boundary (`crates/nest-boot/src/arch/` and minimal arenas in `crates/molt-arena/`): `VMRUN` trampolines, GDT/IDT tables, ISR/NMI routines, and bare-metal tests auditable instruction by instruction.
+* **Rust `#![no_std]` (`nightly`, `x86_64-unknown-none`):** kernel and storage core logic (`nest-boot`, `nest-core`, `cairn-store`), `VMCB` structures, nested page tables (`NPT`), and the `NKCP` binary protocol. Host-side symbiotic tools (`nest-host`, `eft-cli`) are Linux `std` crates.
+* **Clean boundary (`Husk` + `eft`):** the kernel keeps **zero POSIX contamination**.
+
+---
+
+## License & Contributors
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Built by a human-directed team of AI agents — see [CONTRIBUTORS.md](CONTRIBUTORS.md).
