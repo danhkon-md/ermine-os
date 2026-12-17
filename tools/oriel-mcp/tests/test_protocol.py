@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,8 @@ from nest_mcp_bridge.protocol import (
 from nest_mcp_bridge.server import MAX_CAPTURE_BYTES, oriel_inspect_capture
 
 TESTS_DIR = Path(__file__).resolve().parent
-GOLDEN_CAPTURE = TESTS_DIR / "fixtures" / "nkcp_golden.bin"
+GOLDEN_CAPTURE_B64 = TESTS_DIR / "fixtures" / "nkcp_golden.b64"
+GOLDEN_CAPTURE_BIN = TESTS_DIR / "fixtures" / "nkcp_golden.bin"
 REPO_ROOT = TESTS_DIR.parents[2]
 REAL_COM2_CAPTURE = REPO_ROOT / "target" / "oriel-com2.bin"
 HOST_SYMBIOTIC_CAPTURE = REPO_ROOT / "target" / "oriel-host.bin"
@@ -164,9 +166,15 @@ def test_server_rejects_oversized_capture(tmp_path: Path) -> None:
     assert "límite máximo" in res["error"]
 
 
-def test_golden_fixture_always_passes() -> None:
-    assert GOLDEN_CAPTURE.is_file(), f"Falta fixture golden en {GOLDEN_CAPTURE}"
-    _assert_valid_phase2c_capture(GOLDEN_CAPTURE.read_bytes(), GOLDEN_CAPTURE)
+def test_golden_fixture_always_passes(tmp_path: Path) -> None:
+    assert GOLDEN_CAPTURE_B64.is_file(), f"Falta fixture golden base64 en {GOLDEN_CAPTURE_B64}"
+    b64_compact = "".join(GOLDEN_CAPTURE_B64.read_text(encoding="ascii").split())
+    raw = base64.b64decode(b64_compact, validate=True)
+    if GOLDEN_CAPTURE_BIN.is_file():
+        assert raw == GOLDEN_CAPTURE_BIN.read_bytes(), "nkcp_golden.b64 y nkcp_golden.bin difieren"
+    golden_bin = tmp_path / "nkcp_golden.bin"
+    golden_bin.write_bytes(raw)
+    _assert_valid_phase2c_capture(raw, golden_bin)
 
 
 @pytest.mark.skipif(
