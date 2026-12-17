@@ -6,3 +6,5 @@ Objetivo: CI honesto, README técnico primero, clon frío Limine, CONTRIBUTORS/b
 Bloqueo: Fase 4B espera dictamen GPT Paquete B; inversión hermano aceptada sin fecha
 Diff actual: Diff 2 revisado (`README.md`, `Makefile`, `scripts/fetch-limine.sh` + `STATE.md`/`EVIDENCE.md`, sin commit/push; descripción GitHub "targeting sealed" queda manual Anko)
 Siguiente: DeepSeek re-audita Diff 2 en AUDIT_VERDICT.md, Archie reproduce, Anko da luz verde -> commit/push Diff 2 -> Diff 3 CONTRIBUTORS -> Diff 4 invariantes host
+
+Diff 3 facade cleanup by Archie: CI badge, public README internal jargon removed, GEMINI pointer to AGENTS.

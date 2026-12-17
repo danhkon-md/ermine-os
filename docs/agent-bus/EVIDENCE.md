@@ -58,3 +58,5 @@ NO VERIFICADO: equivalencia árbol GitHub desde Dell sin origin.
   - Ejecución remota de GitHub Actions y commit público `9f2131d` directamente desde Dell (reportado por Anko; sin remoto `origin` en `hakonite`).
   - Ejecución de Path A2 en un host físico no-Linux (macOS/Windows).
   - Edición manual de la descripción del repositorio en GitHub ("targeting sealed") — corresponde a Anko.
+
+Diff 3 facade cleanup by Archie: CI badge, public README internal jargon removed, GEMINI pointer to AGENTS.

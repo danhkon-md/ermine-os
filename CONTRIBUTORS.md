@@ -13,8 +13,7 @@ is committed — no claim lands without reproducible evidence.
 
 ## How the team works
 
-1. **Gemini builds** a phase in Antigravity on the Dell (`hakonite`),
-   driven from the Mac.
+1. **Gemini builds** a phase in Antigravity on the development host.
 2. **DeepSeek audits** the code read-only — confinement, ABI, hardware
    correctness — and reports findings by severity.
 3. **Archie verifies** independently: rebuilds, reproduces the QEMU

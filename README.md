@@ -5,6 +5,8 @@
   Post-Unix x86_64 hypervisor micro-monitor, orthogonal COW store, and symbiotic KVM capsule runtime in <code>ASM + Rust</code>.
 </p>
 
+<p align="center"><a href="https://github.com/danhkon-md/ermine-os/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/danhkon-md/ermine-os/actions/workflows/ci.yml/badge.svg" /></a></p>
+
 ---
 
 ## 1. What Ermine / NEST is (Current State: Phase 4A)
@@ -15,11 +17,11 @@ Ermine / NEST splits execution across two complementary planes:
 
 ### CI & Hardware Evidence
 
-* **Public GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** defines 3 jobs (`rust-host-and-nostd`, `oriel-mcp`, `kaishakunin-size-check`) on GitHub-hosted `ubuntu-latest` runners. Green `3/3` execution on public commit `9f2131d` was **reported by Anko** (`NO VERIFICADO` directly from the local `hakonite` clone, which has no `origin` remote). CI tests Linux host unit suites, bare-metal `#![no_std]` compilation of `cairn-store`, Oriel golden fixture tests (`.b64`), and the `nest-boot` 32 KiB `.text + .rodata` budget — it does **not** claim AMD-V / KVM execution on GitHub runners.
-* **Measured Kaishakunin ELF (`target/x86_64-unknown-none/release/nest-boot`, `readelf`/`size`/`nm` on `hakonite`):**
+* **Public GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** defines 3 jobs (`rust-host-and-nostd`, `oriel-mcp`, `kaishakunin-size-check`) on GitHub-hosted `ubuntu-latest` runners. The badge above reflects the latest public run. CI tests selected Linux host suites (nest-core, cairn-store, eft-cli), bare-metal `#![no_std]` compilation of `cairn-store`, Oriel golden fixture tests (`.b64`), and the `nest-boot` 32 KiB `.text + .rodata` budget — it does **not** claim AMD-V / KVM execution on GitHub runners.
+* **Measured Kaishakunin ELF (`target/x86_64-unknown-none/release/nest-boot`, `readelf`/`size`/`nm` on an AMD-V Linux host):**
   * Code + read-only budget (`make size-check`): **`.text = 13 199 B` + `.rodata = 3 408 B` = `16 607 B`** (`50.7%` of the `32 768 B` budget).
   * Mutable RAM surface (separate from the 32 KiB code budget): **`.data = 4 B` + `.bss = 98 304 B` = `98 308 B`** (`115 147 B` total loadable ELF including `216 B` `.limine_requests` and `16 B` `.got`; full symbol breakdown in [Wiki 02](docs/wiki/02-kaishakunin-svm-y-npt.md#6-superficie-medida-del-binario-elf-códigoconstantes-vs-ram-mutable)).
-* **Hardware-verified runs on AMD-V Linux host (`hakonite`, QEMU/KVM nested AMD-V + `/dev/kvm`):**
+* **Hardware-verified runs on AMD-V Linux host (QEMU/KVM nested AMD-V + `/dev/kvm`):**
   * Sovereign mode: 8/8 hostile & clean ASM arenas rescued, 9 `NKCP v1` frames (`688 B`) on `COM2`.
   * Symbiotic mode: 7/7 `.vellum` capsules rescued on `/dev/kvm`, 8 `NKCP v1` frames (`608 B`), Cairn cold remount `Clean`.
   * `eft` CLI + Cairn rollback: `.nest` v1 pack/verify/inspect/run (`128 B` `NKCP v1` verified by Oriel) + 20-test Cairn power-loss/torn-write/rollback suite.
@@ -67,9 +69,9 @@ cargo +nightly build --release -p nest-boot
 size -A target/x86_64-unknown-none/release/nest-boot
 ```
 
-### Path A2 — Non-Linux host subset (`nest-core`, `cairn-store`, `oriel-mcp` — `NO VERIFICADO` on non-Linux hosts)
+### Path A2 — Non-Linux host subset (`nest-core`, `cairn-store`, `oriel-mcp` — `not yet tested` on non-Linux hosts)
 
-`crates/nest-host` and `crates/eft-cli` are **Linux-only** (`x86_64-unknown-linux-gnu`). On non-Linux hosts (e.g. macOS), only the platform-independent subset is expected to run using your native host target (this path is **`NO VERIFICADO`** on physical macOS/Windows hardware):
+`crates/nest-host` and `crates/eft-cli` are **Linux-only** (`x86_64-unknown-linux-gnu`). On non-Linux hosts (e.g. macOS), only the platform-independent subset is expected to run using your native host target (this path is **`not yet tested`** on physical macOS/Windows hardware):
 
 ```sh
 HOST_TARGET="$(rustc -vV | awk '/host:/ {print $2}')"
