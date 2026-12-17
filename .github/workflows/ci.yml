@@ -1,0 +1,120 @@
+# Ermine / NEST — CI honesto en GitHub-hosted runners (ubuntu-latest).
+#
+# Alcance verificado en este workflow:
+#   - Pruebas unitarias de host (sin /dev/kvm): nest-core, cairn-store, eft-cli (excluyendo integration_eft_*).
+#   - Compilación bare-metal #![no_std] de cairn-store (x86_64-unknown-none).
+#   - Suite unitaria + fixture golden de tools/oriel-mcp (pytest).
+#   - Compilación ELF de nest-boot y compuerta de presupuesto .text + .rodata <= 32 768 B (GNU size -A).
+#
+# Alcance NO verificado en GitHub-hosted runners (requiere /dev/kvm o AMD-V anidado en hardware propio):
+#   - Arranque QEMU/KVM de nest.iso y las 8 arenas AMD-V (SVM/NPT) del Kaishakunin.
+#   - Pruebas de integración /dev/kvm en nest-host y eft-cli (integration_eft_*).
+#   - Generación de nest.iso con binarios Limine v8 (ver README para clon frío).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-host-and-nostd:
+    name: Rust host tests & cairn-store no_std
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install NASM (required by nest-host build.rs)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm
+
+      - name: Setup Rust stable & nightly (x86_64-unknown-none)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal --target x86_64-unknown-none
+          rustc --version
+          rustc +nightly --version
+
+      - name: Test nest-core (host)
+        run: cargo test -p nest-core --target x86_64-unknown-linux-gnu
+
+      - name: Test cairn-store (host)
+        run: cargo test -p cairn-store --target x86_64-unknown-linux-gnu
+
+      - name: Check cairn-store bare-metal (#![no_std])
+        run: cargo +nightly check -p cairn-store --target x86_64-unknown-none
+
+      - name: Test eft-cli (host only, skipping /dev/kvm integration tests)
+        run: cargo test -p eft-cli --target x86_64-unknown-linux-gnu -- --skip integration_eft_
+
+  oriel-mcp:
+    name: Oriel MCP decoder & golden tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/oriel-mcp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync environment (frozen lockfile)
+        run: uv sync --frozen --python 3.13
+
+      - name: Run Oriel pytest suite (unit + golden fixture)
+        run: uv run pytest -v
+
+  kaishakunin-size-check:
+    name: Kaishakunin ELF build & 32 KiB budget check (no AMD-V execution)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install NASM & GNU binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils
+
+      - name: Setup Rust nightly (x86_64-unknown-none)
+        run: |
+          rustup toolchain install nightly --profile minimal --target x86_64-unknown-none
+          rustc +nightly --version
+
+      - name: Build nest-boot ELF (release, bare-metal)
+        run: cargo +nightly build --release -p nest-boot
+
+      - name: Enforce 32 KiB .text + .rodata budget (GNU size -A)
+        run: |
+          size -A target/x86_64-unknown-none/release/nest-boot | awk -v limit=32768 '
+            $1 == ".text"   { t = $2 }
+            $1 == ".rodata" { r = $2 }
+            $1 == ".data"   { d = $2 }
+            $1 == ".bss"    { b = $2 }
+            END {
+              total = t + r;
+              printf "[SIZE-CHECK] .text=%d B, .rodata=%d B, total=%d B (budget=%d B) | mutable .data=%d B, .bss=%d B\n", t, r, total, limit, d, b;
+              if (total == 0 || total > limit) {
+                printf "[SIZE-CHECK] FAIL: .text + .rodata (%d B) excede %d B\n", total, limit;
+                exit 1;
+              }
+              printf "[SIZE-CHECK] PASS (%.1f%% del presupuesto de 32 KiB)\n", (total * 100.0) / limit;
+            }'
