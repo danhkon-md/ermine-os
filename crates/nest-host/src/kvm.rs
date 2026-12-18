@@ -486,19 +486,22 @@ fn default_tss32_segment() -> KvmSegment {
 
 /// Ejecuta una arena en binario plano bajo `/dev/kvm` respetando estrictamente su manifiesto `.vellum`.
 ///
-/// Políticas de capacidades en Modo Simbiótico Fase 3B:
+/// Políticas de capacidades en Modo Simbiótico:
 /// - `allow_io = true`: **rechazado** explícitamente con `KvmError::UnsupportedCapability("allow_io")`
 ///   (el Modo Simbiótico nunca concede acceso directo a puertos de E/S x86 físicos a una cápsula).
-/// - `allow_msr = false`: activa `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`),
-///   interceptando accesos MSR en userspace (`EXIT_MSR = 0x07C`).
-/// - `allow_msr = true`: permitido explícitamente omitiendo `KVM_X86_SET_MSR_FILTER`, delegando el manejo
-///   al filtro estándar en-kernel de KVM sin salida `KVM_EXIT_X86_WRMSR`/`RDMSR` a userspace.
+/// - `allow_msr = true`: **rechazado** incondicionalmente (*hard-deny*) con
+///   `KvmError::UnsupportedCapability("allow_msr")` hasta que exista una allowlist explícita de MSRs.
+/// - `allow_msr = false`: instala siempre `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER`
+///   (`DEFAULT_DENY`), interceptando accesos MSR en userspace (`EXIT_MSR = 0x07C`).
 pub fn run_arena_kvm(
     manifest: &VellumManifest,
     code: &[u8],
 ) -> Result<KvmForensicOutcome, KvmError> {
     if manifest.allow_io {
         return Err(KvmError::UnsupportedCapability("allow_io"));
+    }
+    if manifest.allow_msr {
+        return Err(KvmError::UnsupportedCapability("allow_msr"));
     }
 
     let mem_size = manifest.max_mem_bytes as usize;
@@ -531,43 +534,40 @@ pub fn run_arena_kvm(
         }
         let vm_fd = OwnedFd(raw_vm);
 
-        // Si `.vellum` deniega MSRs (`allow_msr = false`), activar filtro MSR DEFAULT_DENY -> userspace.
-        // Si `allow_msr = true`, se omite el filtro y KVM aplica su emulación estándar en-kernel.
-        if !manifest.allow_msr {
-            let mut cap = KvmEnableCap {
-                cap: KVM_CAP_X86_USER_SPACE_MSR,
-                flags: 0,
-                args: [KVM_MSR_EXIT_REASON_FILTER, 0, 0, 0],
-                pad: [0; 64],
-            };
-            if libc::ioctl(vm_fd.0, KVM_ENABLE_CAP, &mut cap) < 0 {
-                return Err(KvmError::IoctlFailed(
-                    "KVM_ENABLE_CAP(USER_SPACE_MSR)",
-                    last_errno(),
-                ));
-            }
-            // Linux KVM rechaza DEFAULT_DENY con 0 rangos (EINVAL); un rango de 8 MSRs con bitmap=0x00
-            // mantiene denegación total (bit 0 = deny) en todo el espacio MSR.
-            let mut deny_bitmap: [u8; 1] = [0x00];
-            let mut ranges = [KvmMsrFilterRange::default(); 16];
-            ranges[0] = KvmMsrFilterRange {
-                flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
-                nmsrs: 8,
-                base: 0,
-                _pad: 0,
-                bitmap: deny_bitmap.as_mut_ptr(),
-            };
-            let filter = KvmMsrFilter {
-                flags: KVM_MSR_FILTER_DEFAULT_DENY,
-                _pad: 0,
-                ranges,
-            };
-            if libc::ioctl(vm_fd.0, KVM_X86_SET_MSR_FILTER, &filter) < 0 {
-                return Err(KvmError::IoctlFailed(
-                    "KVM_X86_SET_MSR_FILTER",
-                    last_errno(),
-                ));
-            }
+        // Filtro MSR DEFAULT_DENY instalado SIEMPRE incondicionalmente (`allow_msr = true` es hard-deny).
+        let mut cap = KvmEnableCap {
+            cap: KVM_CAP_X86_USER_SPACE_MSR,
+            flags: 0,
+            args: [KVM_MSR_EXIT_REASON_FILTER, 0, 0, 0],
+            pad: [0; 64],
+        };
+        if libc::ioctl(vm_fd.0, KVM_ENABLE_CAP, &mut cap) < 0 {
+            return Err(KvmError::IoctlFailed(
+                "KVM_ENABLE_CAP(USER_SPACE_MSR)",
+                last_errno(),
+            ));
+        }
+        // Linux KVM rechaza DEFAULT_DENY con 0 rangos (EINVAL); un rango de 8 MSRs con bitmap=0x00
+        // mantiene denegación total (bit 0 = deny) en todo el espacio MSR.
+        let mut deny_bitmap: [u8; 1] = [0x00];
+        let mut ranges = [KvmMsrFilterRange::default(); 16];
+        ranges[0] = KvmMsrFilterRange {
+            flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
+            nmsrs: 8,
+            base: 0,
+            _pad: 0,
+            bitmap: deny_bitmap.as_mut_ptr(),
+        };
+        let filter = KvmMsrFilter {
+            flags: KVM_MSR_FILTER_DEFAULT_DENY,
+            _pad: 0,
+            ranges,
+        };
+        if libc::ioctl(vm_fd.0, KVM_X86_SET_MSR_FILTER, &filter) < 0 {
+            return Err(KvmError::IoctlFailed(
+                "KVM_X86_SET_MSR_FILTER",
+                last_errno(),
+            ));
         }
 
         // Reservar memoria anónima alineada a página para la arena (`max_mem_bytes`)

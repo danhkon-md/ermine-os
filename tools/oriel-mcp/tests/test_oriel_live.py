@@ -543,7 +543,7 @@ def test_anti_confused_deputy_cairn_volume_and_object_id(
     assert len(calls) == 1 and calls[0][0] == "inspect"
 
 
-def test_allow_msr_rejected_without_grant_and_allowed_with_grant(
+def test_allow_msr_hard_denied_in_policy_and_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work = tmp_path / "work"
@@ -560,7 +560,7 @@ def test_allow_msr_rejected_without_grant_and_allowed_with_grant(
     )
     monkeypatch.setenv(ORIEL_EFT_BIN_ENV, str(fake_eft))
 
-    # 1. grant con allow_msr=False -> policy_denied sin llegar a `eft run`
+    # 1. Manifiesto .vellum con allow_msr=True y política válida (allow_msr=False) -> policy_denied sin llegar a `eft run`
     _write_policy(
         tmp_path,
         monkeypatch,
@@ -580,11 +580,14 @@ def test_allow_msr_rejected_without_grant_and_allowed_with_grant(
         },
     )
     r_denied = oriel_run_capsule(str(cap))
-    assert r_denied["verdict"] == "DENIED" and r_denied["halt_cause"] == "policy_denied" and r_denied["retryable"] is False
+    assert r_denied["status"] == "FAIL"
+    assert r_denied["verdict"] == "DENIED"
+    assert r_denied["halt_cause"] == "policy_denied"
+    assert r_denied["retryable"] is False
     calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     assert [c[0] for c in calls] == ["inspect"]
 
-    # 2. grant con allow_msr=True -> permitido
+    # 2. Política con grant allow_msr=True -> rechazada fail-closed al cargar política (0 llamadas adicionales a eft)
     _write_policy(
         tmp_path,
         monkeypatch,
@@ -603,8 +606,14 @@ def test_allow_msr_rejected_without_grant_and_allowed_with_grant(
             }
         },
     )
-    r_ok = oriel_run_capsule(str(cap))
-    assert r_ok["status"] == "OK" and r_ok["verdict"] == "RESCUED_OK" and r_ok["halt_cause"] == "clean_exit"
+    r_pol_denied = oriel_run_capsule(str(cap))
+    assert r_pol_denied["status"] == "FAIL"
+    assert r_pol_denied["verdict"] == "DENIED"
+    assert r_pol_denied["halt_cause"] == "policy_denied"
+    assert r_pol_denied["retryable"] is False
+    assert "allow_msr" in r_pol_denied["error"]
+    calls_after = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert calls_after == calls
 
 
 def test_cairn_rollback_always_policy_denied(

@@ -9,11 +9,11 @@
 
 ---
 
-## 1. What Ermine / NEST is (Current State: Phase 4B)
+## 1. What Ermine / NEST is (Current State: Phase 4B — hardening open)
 
 Ermine / NEST splits execution across two complementary planes:
 * **Sovereign plane (`crates/nest-boot`, `#![no_std]` + x86_64 ASM):** Limine v8 higher-half micro-monitor (*Kaishakunin*) for AMD-V (`SVM` + 4-level `NPT`), own 64-bit GDT/TSS/IST, 34-gate IDT, PIT Ch2-calibrated Local APIC Watchdog (`50 ms`), IOPM (12 KiB) + MSRPM (8 KiB), and binary forensic telemetry (`NKCP v1`) over `COM2`.
-* **Symbiotic Linux plane (`crates/nest-host`, `crates/eft-cli`, `tools/oriel-mcp`):** executes `.nest` v1 binary capsules under `/dev/kvm` governed by declarative `.vellum` v1 manifests, persists reports in real disk-backed `cairn-store` volumes (`FileBlockDevice`), and exposes **Oriel Live** (`FastMCP`) under a fail-closed host policy (`ORIEL_POLICY_FILE`), `sha256` grants, `flock` coordination, anti-TOCTOU staging, and live `NKCP v1` verification.
+* **Symbiotic Linux plane (`crates/nest-host`, `crates/eft-cli`, `tools/oriel-mcp`):** executes `.nest` v1 binary capsules under `/dev/kvm` governed by declarative `.vellum` v1 manifests, persists reports in real disk-backed `cairn-store` volumes (`FileBlockDevice`), and exposes **Oriel Live** (`FastMCP`) with an MCP-perimeter fail-closed host policy (`ORIEL_POLICY_FILE`, admission-time `sha256` grants and revocation), cooperative same-UID `flock` coordination among Oriel clients, `0700` `.nest` staging across the hash-to-`eft` window, and live `NKCP v1` verification *(same-UID direct `eft` bypass, ancestor-path/`eft`-path TOCTOU, and native Rust `flock` remain open hardening work)*.
 
 ### CI & Hardware Evidence
 
@@ -25,7 +25,7 @@ Ermine / NEST splits execution across two complementary planes:
   * Sovereign mode: 8/8 hostile & clean ASM arenas rescued, 9 `NKCP v1` frames (`688 B`) on `COM2`.
   * Symbiotic mode: 7/7 `.vellum` capsules rescued on `/dev/kvm`, 8 `NKCP v1` frames (`608 B`), Cairn cold remount `Clean`.
   * `eft` CLI + Cairn rollback: `.nest` v1 pack/verify/inspect/run (`128 B` `NKCP v1` verified by Oriel) + 20-test Cairn power-loss/torn-write/rollback suite.
-  * Oriel Live MCP: 15 negative/unit + 1 live `/dev/kvm` integration tests (`ORIEL_POLICY_FILE` outside repo, `sha256` grants, anti-TOCTOU `0700` staging, ephemeral `128 B` NKCP, `flock` contention, `verdict`/`halt_cause` separation, `rollback -> policy_denied`).
+  * Oriel Live MCP (MCP perimeter only, hardening open): 15 negative/unit + 1 live `/dev/kvm` integration tests (`ORIEL_POLICY_FILE` outside repo, admission-time `sha256` grants, `0700` `.nest` staging for the hash-to-`eft` window, ephemeral `128 B` NKCP, cooperative Oriel-to-Oriel `flock` contention, `verdict`/`halt_cause` separation, MCP `rollback -> policy_denied`).
 
 ---
 
@@ -37,12 +37,12 @@ Ermine / NEST splits execution across two complementary planes:
 | `crates/molt-arena` (9 ASM arenas) | **Implemented & verified** | 8 bare-metal AMD-V arenas validated in QEMU/KVM + `arena_symbiotic_clean` (`ID=9`) for `/dev/kvm` |
 | `crates/nest-core` (`#![no_std]`, NKCP v1) | **Implemented & verified** | Binary wire contract (`NkcpHeader` 16 B, `NkcpBootInfo` 32 B, `NkcpForensicReport` 64 B), bitwise & 4 KiB streaming CRC-32 IEEE (non-cryptographic), exact-length validation |
 | `crates/cairn-store` (`#![no_std]`, Cairn v1) | **Implemented & verified** | `#![forbid(unsafe_code)]` COW orthogonal store, shadow paging, dual A/B superblocks, double `flush()` barrier, 1-step monotonic A/B `rollback_to_previous_slot()` (`G → G+1`), 20-test power-loss/torn-write suite |
-| `crates/nest-host` + `capsules/*.vellum` (Linux `/dev/kvm`) | **Implemented & verified** | Linux `std` crate; race-free `SIGUSR1`/`KVM_SET_SIGNAL_MASK` Watchdog, `KVM_X86_SET_MSR_FILTER`, `#![forbid(unsafe_code)]` `.vellum` v1 parser, `FileBlockDevice` (`create_new` atomic; native Rust `flock` pending), `run_capsule_payload()`, `allow_io=true` and bare-metal-only IDs `1`/`8` explicitly rejected |
+| `crates/nest-host` + `capsules/*.vellum` (Linux `/dev/kvm`) | **Implemented & verified** | Linux `std` crate; race-free `SIGUSR1`/`KVM_SET_SIGNAL_MASK` Watchdog, `KVM_X86_SET_MSR_FILTER`, `#![forbid(unsafe_code)]` `.vellum` v1 parser, `FileBlockDevice` (`create_new` atomic; native Rust `flock` pending), `run_capsule_payload()`, `allow_io=true`, `allow_msr=true` (hard-deny), and bare-metal-only IDs `1`/`8` explicitly rejected |
 | `crates/eft-cli` (`eft` + `.nest` v1) | **Implemented & verified** | Linux `std` crate (`#![forbid(unsafe_code)]`, zero direct external deps, inherits `libc` transitively via `nest-host`); `pack`/`verify`/`inspect`/`run`/`cairn init,inspect,rollback`; 64 B `.nest` v1 header, anti-DoS cap (`16 842 816 B`) + `O_NONBLOCK` FIFO guard, `--force` overwrite guards, `--json`, exit codes `0/2/3/4/5`. *CRC-32 detects accidental corruption/truncation, not cryptographic authenticity.* |
-| `tools/oriel-mcp` (Oriel offline + **Oriel Live** MCP) | **Implemented & verified (Phase 4B)** | Offline `NKCP v1` CLI (`O_NONBLOCK \| O_NOFOLLOW`, `<= 16 MiB`) + fail-closed `FastMCP("oriel-nkcp")` server (`ORIEL_POLICY_FILE` outside repo, `sha256` grants with `allowed_cairn_volumes`/`allowed_cairn_object_ids`/`allow_msr`, anti-TOCTOU `0700` staging, internal ephemeral `128 B` NKCP, `flock` on `.img` FD, separated `verdict`/`halt_cause`, `retryable: false`, `rollback -> policy_denied`, zero `--force`) |
+| `tools/oriel-mcp` (Oriel offline + **Oriel Live** MCP) | **Implemented (MCP perimeter; hardening open)** | Offline `NKCP v1` CLI (`O_NONBLOCK \| O_NOFOLLOW`, `<= 16 MiB`) + MCP-perimeter fail-closed `FastMCP("oriel-nkcp")` server (`ORIEL_POLICY_FILE` outside repo, admission-time `sha256` grants with `allowed_cairn_volumes`/`allowed_cairn_object_ids` and admission-time revocation/expiration, `allow_msr=true` unconditionally hard-denied, `0700` `.nest` staging for hash-to-`eft`, internal ephemeral `128 B` NKCP, cooperative same-UID `flock` among Oriel clients, separated `verdict`/`halt_cause`, `retryable: false`, MCP `rollback -> policy_denied`, zero `--force`). *Open limits:* does not block direct same-UID `eft` calls; `oriel_cairn_inspect` confines by `allowed_roots` only; ancestor-path TOCTOU, path-based `eft` launch, policy mode checks, and native Rust `flock` remain open. |
 | macOS `Hypervisor.framework` (`HVF`) & Windows `WHPX` | **Planned (not implemented)** | Symbiotic mode currently implements Linux `/dev/kvm` only |
 | Intel VT-x (`VMX`/`EPT`) & Ring 3 fallback | **Planned (not implemented)** | CPUID detection only; no VMCS/EPT monitor yet |
-| Native Rust `flock` in `FileBlockDevice`, MSR allowlist, `.nest` v2 signing | **Planned (not implemented)** | Host-side Rust hardening items tracked for subsequent phases |
+| `openat` ancestor confinement, FD-pinned `eft` exec, native Rust `flock` in `FileBlockDevice`, MSR allowlist, `.nest` v2 signing | **Planned (not implemented)** | Host-side Python and Rust hardening items tracked before certifying Oriel Live |
 | Bare-metal USB demo, `virtio-blk`/AHCI, IOMMU, `Husk`, `Aerie` | **Planned (not implemented)** | Scheduled for Phase 5+ |
 
 ---
@@ -137,8 +137,8 @@ Expected result: `PHASE 2C OK — KAISHAKUNIN HARDENED (8/8 ARENAS)`, 9 `NKCP v1
 | 3A | Cairn orthogonal store (shadow paging, A/B superblocks) | ✅ Implemented & verified |
 | 3B | Symbiotic Linux mode: `nest-host` + `.vellum` (`/dev/kvm`) + `FileBlockDevice` | ✅ Implemented & verified |
 | 4A | `eft-cli` (`.nest` v1 capsule manager + Cairn monotonic A/B COW rollback) | ✅ Implemented & verified |
-| 4B | **Oriel Live** (fail-closed `ORIEL_POLICY_FILE` outside repo, `sha256` grants, anti-TOCTOU `0700` staging, ephemeral NKCP, `flock`, named halt causes, `rollback -> policy_denied`) | ✅ Implemented & verified |
-| 5+ | Native Rust `flock`, MSR allowlist, `.nest` v2 signing, sovereign bare-metal USB demo, bare-metal block driver (`virtio-blk`/AHCI), IOMMU sealing, flagship arena | 📋 Planned |
+| 4B | **Oriel Live** (MCP-perimeter `ORIEL_POLICY_FILE` outside repo, admission-time `sha256` grants/revocation, `0700` `.nest` staging for hash-to-`eft`, ephemeral NKCP, cooperative Oriel `flock`, named halt causes, MCP `rollback -> policy_denied`, `allow_msr` hard-deny) | 🚧 Implemented (hardening open) |
+| 5+ | `openat` confinement, FD-pinned `eft` exec, native Rust `flock`, MSR allowlist, `.nest` v2 signing, sovereign bare-metal USB demo, bare-metal block driver (`virtio-blk`/AHCI), IOMMU sealing, flagship arena | 📋 Planned |
 | — | Intel VT-x/VMX backend, Ring 3 fallback, macOS `HVF`, Windows `WHPX`, `Husk`, `Aerie` | 📋 Planned |
 
 ---
@@ -188,7 +188,7 @@ In **NEST** there are no inherited paths (`/etc`, `/var`). **Cairn** stores stat
 
 #### IV. Agent-native (`Oriel` + `NKCP` + `Vellum`)
 AI is not an accessory bolted on top of a terminal; it is a first-class citizen under deterministic control.
-* **Oriel** exposes a direct binary channel (**NKCP**) and a fail-closed **MCP** bridge (`Oriel Live`) to inspect telemetry, verify `.nest` capsules, and run policy-authorized arenas without parsing ambiguous text.
+* **Oriel** exposes a direct binary channel (**NKCP**) and an MCP-perimeter fail-closed bridge (`Oriel Live`, hardening open) to inspect telemetry, verify `.nest` capsules, and run policy-authorized arenas without parsing ambiguous text.
 * **Vellum** defines, through `.vellum` manifests, explicit capabilities for each arena.
 
 ### Silicon discipline: a strict hybrid architecture

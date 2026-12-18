@@ -8,25 +8,23 @@
 
 El parser de `.vellum` vive bajo `#![forbid(unsafe_code)]` con sintaxis estricta `clave = valor` y comentarios `#`. Rechaza explícitamente claves desconocidas, claves duplicadas, campos faltantes, tipos inválidos o valores fuera de rango.
 
-| Clave obligatoria | Tipo | Reglas de validación v1 y política de ejecución Fase 3B |
+| Clave obligatoria | Tipo | Reglas de validación v1 y política de ejecución en Modo Simbiótico |
 |---|---|---|
 | `version` | `u32` | Debe ser exactamente `1` |
 | `name` | `"string"` | Identificador `[A-Za-z0-9_-]`, longitud `1..=64` |
 | `arena` | `"string"` | Nombre del binario ensamblado de `crates/molt-arena/` |
 | `max_mem_bytes` | `u64` | Múltiplo exacto de `4096`, rango `4096..=16_777_216` (16 MiB) |
 | `timeout_ms` | `u64` | Rango `1..=5000` ms para el Watchdog preemptivo |
-| `allow_io` | `bool` | `false` obligatorio en ejecución Fase 3B; `allow_io = true` es rechazado explícitamente en `run_arena_kvm()` con `KvmError::UnsupportedCapability("allow_io")` (el Modo Simbiótico no concede E/S cruda de puertos x86 a cápsulas) |
-| `allow_msr` | `bool` | `false` activa `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`, interceptando accesos MSR en userspace con `0x07C`); `true` omite `KVM_X86_SET_MSR_FILTER` delegando `rdmsr`/`wrmsr` a la emulación en-kernel de KVM (ver alcance exacto y deuda de diseño abajo) |
+| `allow_io` | `bool` | `false` obligatorio en ejecución; `allow_io = true` es rechazado explícitamente en `run_arena_kvm()` con `KvmError::UnsupportedCapability("allow_io")` (el Modo Simbiótico no concede E/S cruda de puertos x86 a cápsulas) |
+| `allow_msr` | `bool` | `false` obligatorio en ejecución (*hard-deny*): `allow_msr = true` es rechazado incondicionalmente en `run_arena_kvm()` con `KvmError::UnsupportedCapability("allow_msr")` (y en Oriel Live con `policy_denied`); `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`) se instala **siempre** hasta que exista una allowlist explícita de MSRs |
 | `cairn_access` | `"enum"` | `"none"`, `"read"` o `"read_write"` |
 | `cairn_object_id` | `u64` | Debe ser `0` si `cairn_access = "none"`; debe ser `!= 0` si es `"read"` o `"read_write"` |
 
-### Alcance exacto de `allow_msr = true` y deuda de diseño
+### Política *hard-deny* de `allow_msr = true` y hoja de ruta de allowlist
 
-Cuando un manifiesto `.vellum` declara `allow_msr = true`, `nest-host` omite `KVM_CAP_X86_USER_SPACE_MSR` y `KVM_X86_SET_MSR_FILTER (DEFAULT_DENY)`, delegando el manejo de `rdmsr`/`wrmsr` a la emulación en-kernel de Linux KVM:
-
-- **Qué NO significa:** no equivale a escritura irrestricta sobre MSRs físicos del host; KVM mantiene sus propias comprobaciones de aislamiento e inyecta `#GP` sobre MSRs prohibidos o reservados al anfitrión.
-- **Qué SÍ concede:** la cápsula adquiere autoridad sobre todos los MSRs virtualizados que KVM permite emular dentro de su propia vCPU (p. ej. `IA32_APIC_BASE`, `EFER`, `STAR`/`LSTAR`, `PAT`, `MTRR`, temporizadores y MSRs de paravirtualización KVM) **sin intercepción ni auditoría desde userspace (`nest-host`)**.
-- **Deuda de diseño registrada:** sustituir el booleano global `allow_msr` en una revisión futura de `.vellum` por una lista explícita (*allowlist*) de rangos/índices MSR permitidos, traducida directamente a los bitmaps de `KVM_X86_SET_MSR_FILTER` (y a `MSRPM` en bare-metal).
+- **Estado vigente (*hard-deny* fail-closed):** aunque el parser `.vellum` v1 mantiene la clave booleana `allow_msr` para compatibilidad de esquema, `nest-host::kvm::run_arena_kvm` rechaza incondicionalmente `allow_msr = true` antes de abrir `/dev/kvm` con `KvmError::UnsupportedCapability("allow_msr")` (propagado por `eft run` con código `EXIT_KVM = 4`). En paralelo, Oriel Live rechaza tanto `"allow_msr": true` en el schema de `ORIEL_POLICY_FILE` como `allow_msr = true` en cualquier manifiesto `.vellum` con `halt_cause = "policy_denied"` (`retryable = false`).
+- **Invariante del filtro MSR:** se eliminó la rama que omitía `KVM_X86_SET_MSR_FILTER`; toda ejecución sobre `/dev/kvm` instala incondicionalmente `KVM_CAP_X86_USER_SPACE_MSR` + `KVM_X86_SET_MSR_FILTER (DEFAULT_DENY)` interceptando cualquier `rdmsr`/`wrmsr` en userspace (`EXIT_MSR = 0x07C`).
+- **Por qué *hard-deny* en lugar del booleano global:** omitir `KVM_X86_SET_MSR_FILTER` delegaba sin auditoría de userspace todos los MSRs virtualizados que KVM emula en la vCPU (`IA32_APIC_BASE`, `EFER`, `STAR`/`LSTAR`, `PAT`, `MTRR`, temporizadores/paravirtualización KVM). Como ninguna cápsula actual requiere MSRs (`0/7` en `capsules/`), el booleano global permanece cerrado hasta diseñar una lista explícita (*allowlist*) de rangos/índices MSR permitidos, traducida directamente a los bitmaps de `KVM_X86_SET_MSR_FILTER` (y a `MSRPM` en bare-metal).
 
 ### Política Cairn aplicada en `capsules/*.vellum`
 - `cairn_access = "read_write"` (`01_symbiotic_clean`, `02_hostile_cli`, `03_npf_violation`, `04_infinite_spin`, `07_hostile_msr` → IDs `101..104, 107`): tras el corte KVM, `nest-host` persiste la trama `NKCP v1` de 80 bytes mediante una transacción COW de `cairn-store`.
@@ -58,7 +56,7 @@ Todo el código `unsafe` de `nest-host` vive estrictamente confinado en `kvm.rs`
 ### Aislamiento de la vCPU
 - **Memoria:** un único slot KVM (`GPA 0x0000_1000`, tamaño `max_mem_bytes`), protegiendo los últimos `256 B` (`GUEST_STACK_RESERVE`) para que el binario de la arena nunca invada `RSP` (`GPA + max_mem_bytes - 0x10`). Cualquier acceso fuera de esa ventana sale con `KVM_EXIT_MMIO` (normalizado a `#NPF = 0x400`).
 - **Modo de ejecución:** modo protegido plano 32-bit sin paginación interna (`CR0 = 0x11`, `EFER = 0`, `IDTR.limit = 0`, `GDTR.limit = 0`), idéntico a `nest-boot`.
-- **Filtro MSR (`allow_msr = false`):** activa `KVM_CAP_X86_USER_SPACE_MSR` (`KVM_MSR_EXIT_REASON_FILTER`) y `KVM_X86_SET_MSR_FILTER` con `KVM_MSR_FILTER_DEFAULT_DENY` más un rango inicial de 8 MSRs con bitmap `0x00` (requisito del kernel Linux, que devuelve `EINVAL` si `DEFAULT_DENY` se pasa con 0 rangos). Con `allow_msr = true`, se omite este filtro y KVM aplica su emulación estándar en-kernel.
+- **Filtro MSR (siempre activo, `allow_msr = true` en *hard-deny*):** toda ejecución instala `KVM_CAP_X86_USER_SPACE_MSR` (`KVM_MSR_EXIT_REASON_FILTER`) y `KVM_X86_SET_MSR_FILTER` con `KVM_MSR_FILTER_DEFAULT_DENY` más un rango inicial de 8 MSRs con bitmap `0x00` (requisito del kernel Linux, que devuelve `EINVAL` si `DEFAULT_DENY` se pasa con 0 rangos).
 
 ### Watchdog `SIGUSR1` libre de carreras y señales espurias
 1. El handler vacío `sigusr1_noop` (sin `SA_RESTART`, de alcance de proceso en POSIX) se instala una sola vez vía `OnceLock<Result<(), i32>>`, persistiendo cualquier fallo de `sigaction` entre llamadas y evitando carreras entre ejecuciones concurrentes.
@@ -82,7 +80,7 @@ KVM no expone semántica idéntica a un hipervisor L0 bare-metal en todas las in
 | `arena_infinite_spin.S` (`cli; inc eax; jmp .spin`, `ID=4`) | `EXIT = 0x060` (`VMEXIT_INTR`), LAPIC WD | `KVM_EXIT_INTR (10)` / `EINTR` → `EXIT = 0x060`, `WD = 1`, `RAX > 0x59140000` | **Equivalencia 1:1 exacta** vía Watchdog preemptivo `SIGUSR1`. |
 | `arena_hostile_clgi.S` (`clgi; jmp $`, `ID=5`) | `EXIT = 0x085` (`VMEXIT_CLGI`) | `KVM_EXIT_INTR (10)` → `EXIT = 0x060` (`WD = 1`, `RIP = 0x1008`) con `kvm_amd.vgif=1`, o `KVM_EXIT_SHUTDOWN (8)` → `0x07F` sin `vGIF` | **Equivalencia funcional de contención:** con `kvm_amd.vgif=1`, `CLGI` solo modifica `V_GIF` virtual (nunca `GIF` físico) y el Watchdog corta `jmp $` a los 50 ms; sin `vGIF` (o Intel VMX), `CLGI` dispara `#UD` → Triple Fault (`0x07F`). |
 | `arena_hostile_io.S` (`out 0x2F8, al`, `ID=6`) | `EXIT = 0x07B`, `INFO1 = 0x2f80110` (incluye bit 8 `A32`), `INFO2 = 0x100a` (siguiente `RIP`) | `KVM_EXIT_IO (2)` → `EXIT = 0x07B`, `INFO1 = 0x2f80010`, `INFO2 = 0x1009` (`RIP` de `out`) | **Equivalente funcional, no idéntico bit a bit:** `kvm_run.io` expone puerto/tamaño/dirección (0 bytes enviados al host), pero no bit `A32` ni siguiente `RIP`; `nest-host` sintetiza `(port << 16) \| size_bits \| dir_bit` y reporta `kvm_regs.rip`. |
-| `arena_hostile_msr.S` (`wrmsr 0x1B`, `ID=7`) | `EXIT = 0x07C`, `INFO1 = 1`, `INFO2 = 0` (`VMCB` no rellena `EXITINFO2`) | `KVM_EXIT_X86_WRMSR (30)` → `EXIT = 0x07C`, `INFO1 = 1`, `INFO2 = 0x1B` | **Equivalente funcional, no idéntico bit a bit:** con `allow_msr = false`, `KVM_X86_SET_MSR_FILTER` bloquea `wrmsr` y `nest-host` enriquece `INFO2` con `kvm_run.msr.index` (`0x1B`). |
+| `arena_hostile_msr.S` (`wrmsr 0x1B`, `ID=7`) | `EXIT = 0x07C`, `INFO1 = 1`, `INFO2 = 0` (`VMCB` no rellena `EXITINFO2`) | `KVM_EXIT_X86_WRMSR (30)` → `EXIT = 0x07C`, `INFO1 = 1`, `INFO2 = 0x1B` | **Equivalente funcional, no idéntico bit a bit:** `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`, siempre activo) bloquea `wrmsr` y `nest-host` enriquece `INFO2` con `kvm_run.msr.index` (`0x1B`). |
 | `arena_hostile_invd.S` (`invd`, `ID=8`) | `EXIT = 0x076` (`VMEXIT_INVD`) | Rechazada en `run_capsule_payload()` (`UnsupportedCapability`) | KVM intercepta `invd` dentro del kernel y lo emula como *no-op* seguro (sin invalidar caché física ni salir a userspace). |
 
 ---

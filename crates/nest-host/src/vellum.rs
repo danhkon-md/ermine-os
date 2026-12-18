@@ -42,8 +42,10 @@ impl CairnAccess {
 /// Nota de ejecución en Modo Simbiótico (`/dev/kvm`, Fase 3B):
 /// - `allow_io = true` es parseado como booleano válido del esquema v1, pero rechazado en ejecución
 ///   por `kvm::run_arena_kvm` con `KvmError::UnsupportedCapability("allow_io")`.
-/// - `allow_msr = false` activa `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`); `allow_msr = true`
-///   omite el filtro permitiendo la emulación estándar en-kernel de KVM.
+/// - `allow_msr = true` es parseado como booleano válido del esquema v1, pero rechazado
+///   incondicionalmente (*hard-deny*) por `kvm::run_arena_kvm` con
+///   `KvmError::UnsupportedCapability("allow_msr")` hasta que exista una allowlist explícita de MSRs;
+///   `KVM_X86_SET_MSR_FILTER` (`DEFAULT_DENY`) se instala siempre.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VellumManifest {
     pub version: u32,

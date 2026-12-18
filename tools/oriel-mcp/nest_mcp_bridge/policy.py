@@ -277,6 +277,11 @@ def load_policy(*, repo_root: Path = REPO_ROOT) -> OrielPolicy:
         for bool_field in ("allow_cairn_write", "allow_msr", "allow_io", "revoked"):
             if not isinstance(gdoc[bool_field], bool):
                 raise PolicyError(f"'{bool_field}' en grant '{sha}' debe ser booleano")
+        if gdoc["allow_msr"]:
+            raise PolicyError(
+                f"'allow_msr: true' en grant '{sha}' está en hard-deny hasta implementar allowlist explícita de MSRs",
+                halt_cause="policy_denied",
+            )
 
         max_timeout_ms = gdoc["max_timeout_ms"]
         if not _is_strict_int(max_timeout_ms) or not (1 <= max_timeout_ms <= 5000):

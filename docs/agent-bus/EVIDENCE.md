@@ -1,6 +1,6 @@
 # EVIDENCE
 Repo público auditado: 14 commits, sin .github, README manifiesto primero, Limine ausente en raíz pública.
-Dell: HEAD 82d9835, árbol limpio antes de blackboard.
+Dell: HEAD 8964a56, árbol limpio antes de blackboard.
 NO VERIFICADO: equivalencia árbol GitHub desde Dell sin origin.
 
 ## Diff 1 — `.github/workflows/ci.yml` (2026-12-16, hakonite)
@@ -72,6 +72,31 @@ Diff 3 facade cleanup by Archie: CI badge, public README internal jargon removed
   - `make size-check`: `[SIZE-CHECK] .text=13199 B, .rodata=3408 B, total=16607 B (budget=32768 B) — PASS (50.7%)`.
   - `git diff --stat crates/`: vacío.
 - NO VERIFICADO:
-  - Ejecución remota en GitHub Actions `ubuntu-latest` y estado del árbol público `563800b` (sin remoto `origin` / sin push).
+  - Ejecución remota en GitHub Actions `ubuntu-latest` y estado del árbol público `fbd5325` (sin remoto `origin` / sin push).
   - `test_integration_real_qemu_com2_capture` (saltada por ausencia de `target/oriel-com2.bin` en esta corrida).
   - Ejecución en hardware físico no-Linux (macOS/Windows).
+## Contraprueba adversarial post-4B (2026-12-17, clon desechable `/tmp/ermine-refute-fbd5325` sobre `8974554`, eliminado al terminar)
+- **Estado 4B:** certificado retirado formalmente por DeepSeek; nota de seguridad congelada en `4/10` (`docs/agent-bus/AUDIT_VERDICT.md` conserva Diff 3 PASS y no se modifica fuera del rol de DeepSeek).
+- **Resultados literales 2.1–2.8:**
+  - **2.1 (`REPRODUCIDO`):** con `cairn_flock(LOCK_EX)` activo (`fd=6, O_CLOEXEC=True`), `eft run --cairn` sin grant escribió `obj=777 gen=2 sha256=33fbec840386a459 (rc=0)`, `eft cairn rollback` revirtió (`gen=3 sha256=1a5852032a1fc421 rc=0`) y `eft cairn init --force` destruyó el volumen (`vol=0xdead0021 gen=1 sha256=c1c4e477acbb82ca rc=0`).
+  - **2.2 (`REPRODUCIDO`):** swap de ancestro entre `check_no_symlinks_on_path()` y `os.open()` filtró captura externa en `oriel_inspect_capture` (`status=OK cpu_vendor=OUTSIDE_LEAK`) y `read_bounded_regular` (`b'OUTSIDE_SECRET_LEAKED_2_2'`); `openat(dirfd, part, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK)` en Linux 6.12 bloqueó el swap con `errno=20 (ENOTDIR)`.
+  - **2.3 (`REPRODUCIDO`):** concurrencia `Oriel Live` (`LOCK_EX`, `obj=101`) vs `eft` directo (`obj=102`) y dos `eft` directos devolvieron ambos `OK`/`rc=0 gen=2`, pero sufrieron **`lost update`** silencioso dejando `entry_count=1` solo con `obj=102`; `FileBlockDevice::create` (`cairn_backend.rs:95`) trunca con `O_TRUNC` antes de poder invocar `flock(2)`.
+  - **2.4 (`REPRODUCIDO`):** `eft run` pausado con `SIGSTOP` (`pid=2412213, gen=1`), revocación en `ORIEL_POLICY_FILE` (`policy_check_while_stopped=revocation`), tras `SIGCONT` publicó `final_gen=2` con `obj=101`.
+  - **2.5 (`PARCIALMENTE CONFIRMADO`):** `oriel_cairn_inspect(volume-B.img)` devolvió `status=OK volume_id=0x00000000bbbb0002` con grant solo para `volume-A.img` (brecha de mínimo privilegio; docs solo prometían `allowed_roots`).
+  - **2.6 (`PARCIALMENTE CONFIRMADO`):** `kvm.rs:536` omitía `KVM_X86_SET_MSR_FILTER` cuando `allow_msr = true` (cerrado en `2A-bis`).
+  - **2.7 (`REPRODUCIDO` a/b, `PARCIALMENTE CONFIRMADO` c):** `load_policy()` aceptó política `0o666`; reemplazo de `eft` entre `resolve_eft_binary()` y `subprocess.run()` ejecutó el binario sustituido (`marker_content=HIJACKED_EFT_EXECUTED`); `TMPDIR` crea `dir_mode=0o700, file_mode=0o600` y no es escalada independiente si el atacante controla el entorno (`/tmp` tiene `0o1777`).
+  - **2.8 (`PARCIALMENTE CONFIRMADO`):** `nest-boot` es single-core con `cli` y 0 drivers PCI/DMA/IOMMU (sin UB ejecutable actual); `StaticCell<T>` con `unsafe impl<T> Sync` queda como deuda ante SMP/DMA futuro.
+
+## Cierre micro-diff `2A-bis` (`allow_msr` hard-deny, commit local `8964a56`, 2026-12-17)
+- `allow_msr = true` rechazado incondicionalmente en `nest-host/src/kvm.rs` (`UnsupportedCapability("allow_msr")`, `KVM_X86_SET_MSR_FILTER DEFAULT_DENY` instalado siempre) y en Oriel Live (`policy.py` y `live.py` → `policy_denied`, `retryable: false`).
+- Evidencia literal (`rustc 1.100.1 (20ddd0171 2026-11-25)`):
+  - Prueba adversarial `eft run` directo con `allow_msr = true`: `rc=4`, `{"status":"ERROR","exit_code":4,"error_class":"KVM","message":"unsupported capability 'allow_msr' in symbiotic /dev/kvm mode"}`.
+  - `cargo test --target x86_64-unknown-linux-gnu -p nest-core -p cairn-store -p nest-host -p eft-cli`: `43/43` (`cairn-store` 20, `eft-cli` 7, `nest-core` 5, `nest-host` 11).
+  - `cargo +nightly check --target x86_64-unknown-none -p cairn-store`: OK (`0.09s`).
+  - `(cd tools/oriel-mcp && env -u ORIEL_POLICY_FILE uv run pytest -v)`: `23 passed, 1 skipped in 1.34s`.
+  - `make size-check`: `.text=13199 B, .rodata=3408 B, total=16607 B (50.7% de 32 KiB) — PASS`.
+
+## Bloque `1a` — De-claim documental y sincronización del blackboard (2026-12-17, base `8964a56`, sin commit)
+- Solo 5 archivos `.md` modificados (`README.md`, `docs/wiki/07-oriel-live-mcp.md`, `docs/devlog/2026-12-17.md`, `docs/agent-bus/STATE.md`, `docs/agent-bus/EVIDENCE.md`); 0 cambios en código, scripts, Cargo, Makefile, `GEMINI.md`, `docs/devlog/2026-12-14.md` ni `AUDIT_VERDICT.md`.
+- Secuencia aprobada: `2A-bis` cerrado (`8964a56`) → `1a` de-claim → `1b + 2A` → `Gate 0 + 2B` → `Ruta 3`.
+- NO VERIFICADO: estado remoto de GitHub / GitHub Actions tras `fbd5325` (sin `origin` en Dell) y texto verbatim de `Ermine_NEST_Dictamen_Post_Fase_4B.md` (archivo no presente en disco).

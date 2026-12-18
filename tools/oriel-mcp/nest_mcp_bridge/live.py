@@ -243,9 +243,9 @@ def _check_manifest_against_grant(
     confined_cairn: Path | None,
 ) -> None:
     """Valida todas las capacidades declaradas por el .vellum contra el grant SHA-256 del host."""
-    if manifest.get("allow_msr") is True and not grant.allow_msr:
+    if manifest.get("allow_msr") is True:
         raise PolicyError(
-            "La cápsula declara allow_msr=true pero el grant SHA-256 no autoriza allow_msr",
+            "La cápsula declara allow_msr=true: capacidad en hard-deny hasta implementar allowlist explícita de MSRs",
             halt_cause="policy_denied",
         )
     if manifest.get("allow_io") is True and not grant.allow_io:

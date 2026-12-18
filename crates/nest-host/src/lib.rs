@@ -728,9 +728,9 @@ cairn_object_id = 42
     }
 
     #[test]
-    fn kvm_allow_msr_true_omits_msr_filter_and_does_not_exit_with_0x07c() {
-        // Política explícita: `allow_msr = true` omite `KVM_X86_SET_MSR_FILTER`, por lo que KVM
-        // maneja `wrmsr 0x1B` en-kernel sin salir a userspace con `KVM_EXIT_X86_WRMSR (0x07C)`.
+    fn kvm_rejects_allow_msr_true_and_always_enforces_msr_filter() {
+        // Política fail-closed (hard-deny): `allow_msr = true` es rechazado antes de abrir KVM
+        // hasta que exista una allowlist explícita de rangos/índices MSR.
         let manifest_allow = VellumManifest {
             version: 1,
             name: "cap_allow_msr".to_string(),
@@ -742,13 +742,15 @@ cairn_object_id = 42
             cairn_access: CairnAccess::None,
             cairn_object_id: 0,
         };
-        let out_allow = run_arena_kvm(&manifest_allow, ARENA_HOSTILE_MSR)
-            .expect("allow_msr=true debe ejecutarse sin error de capacidad");
-        assert_ne!(
-            out_allow.exit_code, EXIT_MSR,
-            "con allow_msr=true (sin KVM_X86_SET_MSR_FILTER) no debe haber salida 0x07C a userspace"
+        assert_eq!(
+            run_arena_kvm(&manifest_allow, ARENA_HOSTILE_MSR).unwrap_err(),
+            KvmError::UnsupportedCapability("allow_msr")
         );
-        // Contrastar con allow_msr=false: el filtro DEFAULT_DENY intercepta wrmsr 0x1B con 0x07C
+        assert_eq!(
+            run_capsule_payload(&manifest_allow, 7, ARENA_HOSTILE_MSR).unwrap_err(),
+            KvmError::UnsupportedCapability("allow_msr")
+        );
+        // Con allow_msr=false: el filtro DEFAULT_DENY se instala siempre e intercepta MSR 0x1B con 0x07C
         let mut manifest_deny = manifest_allow;
         manifest_deny.allow_msr = false;
         let out_deny = run_arena_kvm(&manifest_deny, ARENA_HOSTILE_MSR).unwrap();
@@ -871,6 +873,8 @@ cairn_object_id = 42
         io_allowed.allow_io = true;
         assert_eq!(evaluate_custom_verdict(&io_allowed, &mk(EXIT_IOIO, 0)), VERDICT_FAIL);
 
+        // Defensa en profundidad: aunque run_arena_kvm rechaza allow_msr=true fail-closed,
+        // evaluate_custom_verdict también devuelve VERDICT_FAIL si recibiera allow_msr=true.
         let mut msr_allowed = base_manifest;
         msr_allowed.allow_msr = true;
         assert_eq!(evaluate_custom_verdict(&msr_allowed, &mk(EXIT_MSR, 0)), VERDICT_FAIL);
