@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 
 import pytest
 
+from nest_mcp_bridge.confinement import MAX_CAPTURE_BYTES
+from nest_mcp_bridge.policy import ORIEL_POLICY_FILE_ENV
 from nest_mcp_bridge.protocol import (
     FEAT_KVM_SYMBIOTIC,
     FEAT_LAPIC_WD,
@@ -20,7 +23,7 @@ from nest_mcp_bridge.protocol import (
     encode_forensic_report,
     parse_stream,
 )
-from nest_mcp_bridge.server import MAX_CAPTURE_BYTES, oriel_inspect_capture
+from nest_mcp_bridge.server import oriel_inspect_capture
 
 TESTS_DIR = Path(__file__).resolve().parent
 GOLDEN_CAPTURE_B64 = TESTS_DIR / "fixtures" / "nkcp_golden.b64"
@@ -33,6 +36,21 @@ EXPECTED_EXIT_CODES = [0x081, 0x078, 0x400, 0x060, 0x085, 0x07B, 0x07C, 0x076]
 # arena_hostile_clgi (idx 4) termina en 0x060 (AMD-V vgif=1 + Watchdog) o 0x07F (sin vGIF -> Triple Fault)
 EXPECTED_HOST_EXIT_CODES_FIXED = {0: 0x078, 1: 0x078, 2: 0x400, 3: 0x060, 5: 0x07B, 6: 0x07C}
 EXPECTED_HOST_ARENA_IDS = [9, 2, 3, 4, 5, 6, 7]
+
+
+def _install_read_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, roots: list[Path]) -> Path:
+    policy_path = tmp_path / "oriel-policy.json"
+    policy_doc = {
+        "version": 1,
+        "allowed_roots": [str(r.resolve()) for r in roots],
+        "allow_rollback": False,
+        "policy_generation": 1,
+        "revoked_sha256": [],
+        "grants": {},
+    }
+    policy_path.write_text(json.dumps(policy_doc), encoding="utf-8")
+    monkeypatch.setenv(ORIEL_POLICY_FILE_ENV, str(policy_path))
+    return policy_path
 
 
 def _assert_valid_phase2c_capture(raw: bytes, source_path: Path) -> None:
@@ -64,7 +82,7 @@ def _assert_valid_phase2c_capture(raw: bytes, source_path: Path) -> None:
     assert ((reports[5]["payload"]["exit_info1"] >> 16) & 0xFFFF) == 0x02F8
     assert reports[6]["payload"]["exit_info1"] == 1
 
-    # Verificar herramienta FastMCP oriel_inspect_capture
+    # Verificar herramienta FastMCP oriel_inspect_capture (bajo política fail-closed activa)
     mcp_res = oriel_inspect_capture(str(source_path))
     assert mcp_res["status"] == "OK"
     assert mcp_res["bytes"] == 688
@@ -107,11 +125,9 @@ def test_round_trip_boot_info_and_forensic_report() -> None:
 
 
 def test_rejects_empty_non_bootinfo_first_bitflip_bad_magic_and_truncation() -> None:
-    # Flujo vacío rechazado
     with pytest.raises(NkcpProtocolError, match="vacío"):
         parse_stream(b"")
 
-    # Primer frame que no sea BootInfo (seq=0) rechazado
     only_report = encode_forensic_report(
         seq=0,
         arena_id=1,
@@ -137,42 +153,49 @@ def test_rejects_empty_non_bootinfo_first_bitflip_bad_magic_and_truncation() -> 
         )
     )
 
-    # 1 bit corrompido -> fallo CRC32
     corrupted = bytearray(frame)
     corrupted[24] ^= 0x01
     with pytest.raises(NkcpProtocolError, match="CRC32"):
         parse_stream(bytes(corrupted))
 
-    # Magic inválido
     bad_magic = bytearray(frame)
     bad_magic[0] = ord("X")
     with pytest.raises(NkcpProtocolError, match="Magic"):
         parse_stream(bytes(bad_magic))
 
-    # Trama truncada
     with pytest.raises(NkcpProtocolError, match="truncada"):
         parse_stream(bytes(frame[:-1]))
     with pytest.raises(NkcpProtocolError, match="truncada"):
         parse_stream(bytes(frame[:10]))
 
 
-def test_server_rejects_oversized_capture(tmp_path: Path) -> None:
-    big_file = tmp_path / "oversized.bin"
+def test_server_rejects_oversized_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _install_read_policy(tmp_path, monkeypatch, [data_dir])
+
+    big_file = data_dir / "oversized.bin"
     with big_file.open("wb") as fh:
         fh.truncate(MAX_CAPTURE_BYTES + 1)
 
     res = oriel_inspect_capture(str(big_file))
     assert res["status"] == "FAIL"
+    assert res["retryable"] is False
     assert "límite máximo" in res["error"]
 
 
-def test_golden_fixture_always_passes(tmp_path: Path) -> None:
+def test_golden_fixture_always_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert GOLDEN_CAPTURE_B64.is_file(), f"Falta fixture golden base64 en {GOLDEN_CAPTURE_B64}"
     b64_compact = "".join(GOLDEN_CAPTURE_B64.read_text(encoding="ascii").split())
     raw = base64.b64decode(b64_compact, validate=True)
     if GOLDEN_CAPTURE_BIN.is_file():
         assert raw == GOLDEN_CAPTURE_BIN.read_bytes(), "nkcp_golden.b64 y nkcp_golden.bin difieren"
-    golden_bin = tmp_path / "nkcp_golden.bin"
+
+    data_dir = tmp_path / "captures"
+    data_dir.mkdir()
+    _install_read_policy(tmp_path, monkeypatch, [data_dir])
+
+    golden_bin = data_dir / "nkcp_golden.bin"
     golden_bin.write_bytes(raw)
     _assert_valid_phase2c_capture(raw, golden_bin)
 
@@ -181,7 +204,8 @@ def test_golden_fixture_always_passes(tmp_path: Path) -> None:
     not REAL_COM2_CAPTURE.is_file(),
     reason="target/oriel-com2.bin no presente (ejecuta `make run` para prueba live en QEMU)",
 )
-def test_integration_real_qemu_com2_capture() -> None:
+def test_integration_real_qemu_com2_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_read_policy(tmp_path, monkeypatch, [REPO_ROOT / "target"])
     _assert_valid_phase2c_capture(REAL_COM2_CAPTURE.read_bytes(), REAL_COM2_CAPTURE)
 
 
@@ -189,7 +213,10 @@ def test_integration_real_qemu_com2_capture() -> None:
     not HOST_SYMBIOTIC_CAPTURE.is_file(),
     reason="target/oriel-host.bin no presente (ejecuta `nest-host` para prueba live en /dev/kvm)",
 )
-def test_integration_real_nest_host_symbiotic_capture() -> None:
+def test_integration_real_nest_host_symbiotic_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_read_policy(tmp_path, monkeypatch, [REPO_ROOT / "target"])
     raw = HOST_SYMBIOTIC_CAPTURE.read_bytes()
     assert len(raw) == 608
     frames = parse_stream(raw)

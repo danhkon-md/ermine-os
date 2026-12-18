@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "allowed_roots": [
+    "/var/lib/ermine-oriel"
+  ],
+  "allow_rollback": false,
+  "policy_generation": 1,
+  "revoked_sha256": [],
+  "grants": {
+    "0000000000000000000000000000000000000000000000000000000000000000": {
+      "allowed_cairn_volumes": [
+        "/var/lib/ermine-oriel/cairn-host.img"
+      ],
+      "allowed_cairn_object_ids": [
+        101
+      ],
+      "allow_cairn_write": true,
+      "allow_msr": false,
+      "allow_io": false,
+      "max_timeout_ms": 500,
+      "expires_at": "2027-01-01T00:00:00Z",
+      "revoked": false,
+      "generation": 1
+    }
+  }
+}

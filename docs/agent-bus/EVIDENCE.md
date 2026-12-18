@@ -60,3 +60,18 @@ NO VERIFICADO: equivalencia árbol GitHub desde Dell sin origin.
   - Edición manual de la descripción del repositorio en GitHub ("targeting sealed") — corresponde a Anko.
 
 Diff 3 facade cleanup by Archie: CI badge, public README internal jargon removed, GEMINI pointer to AGENTS.
+## Fase 4B — Oriel Live MCP confinado y fail-closed (2026-12-17, hakonite)
+- Base local: `HEAD 6ab81c1`; `git diff --stat crates/` vacío (0 cambios en `crates/`, `Cargo.*`, `Makefile`, `GEMINI.md`, `docs/devlog/2026-12-14.md` y `AUDIT_VERDICT.md`).
+- Implementación en `tools/oriel-mcp/`:
+  - Nuevos módulos: `confinement.py`, `policy.py`, `locking.py`, `live.py`, `policy.example.json`, `tests/test_oriel_live.py`.
+  - Actualizados: `cli.py` (cierra brecha 16 MiB + `O_NONBLOCK | O_NOFOLLOW`), `server.py` (5 herramientas FastMCP fail-closed bajo `ORIEL_POLICY_FILE`), `__init__.py`, `tests/test_protocol.py`.
+  - Contratos aplicados: `ORIEL_POLICY_FILE` fail-closed fuera del repo (apuntar a `tools/oriel-mcp/policy.example.json` devuelve `policy_denied`), grants `sha256` con `allowed_cairn_volumes`/`allowed_cairn_object_ids`/`allow_msr`/`max_timeout_ms`/revocación/expiración, anti-TOCTOU con staging privado `0700` borrado en `finally`, captura NKCP efímera interna (`oriel_run_capsule(nest_path, cairn_path=None)`), `flock(LOCK_SH/LOCK_EX | LOCK_NB)` sobre FD real de `.img`, `verdict`/`halt_cause` separados con `retryable: false`, `oriel_cairn_rollback -> policy_denied`, cero `--force`, resolución de `eft` vía `ORIEL_EFT_BIN` o `target/.../release/eft` con `O_NOFOLLOW` sin auto-compilar (`node_down`).
+- Evidencia literal en `hakonite`:
+  - `(cd tools/oriel-mcp && uv run pytest -v)`: `23 passed, 1 skipped in 1.36s` (16/16 en `test_oriel_live.py` incluyendo integración real `/dev/kvm` + `eft` + Cairn + NKCP efímero `128 B` + anti-confused-deputy + `rollback -> policy_denied`; 7/8 en `test_protocol.py`, 1 skipped por ausencia de `target/oriel-com2.bin`).
+  - `(cd tools/oriel-mcp && uv run python -m nest_mcp_bridge.cli ../../target/oriel-host.bin)`: `status: OK`, `bytes: 608`, `frame_count: 8`.
+  - `make size-check`: `[SIZE-CHECK] .text=13199 B, .rodata=3408 B, total=16607 B (budget=32768 B) — PASS (50.7%)`.
+  - `git diff --stat crates/`: vacío.
+- NO VERIFICADO:
+  - Ejecución remota en GitHub Actions `ubuntu-latest` y estado del árbol público `563800b` (sin remoto `origin` / sin push).
+  - `test_integration_real_qemu_com2_capture` (saltada por ausencia de `target/oriel-com2.bin` en esta corrida).
+  - Ejecución en hardware físico no-Linux (macOS/Windows).

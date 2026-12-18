@@ -1,63 +1,57 @@
-"""Servidor FastMCP (`oriel-nkcp`) para consultar capturas binarias NKCP v1."""
+"""Servidor FastMCP (`oriel-nkcp`) — Oriel Live confinado y fail-closed para Ermine / NEST."""
 
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .protocol import NkcpProtocolError, parse_stream
-
-MAX_CAPTURE_BYTES = 16 * 1024 * 1024  # 16 MiB límite estricto antes de leer a memoria
+from .confinement import MAX_CAPTURE_BYTES
+from .live import (
+    inspect_cairn_live,
+    inspect_capture_live,
+    inspect_nest_live,
+    rollback_cairn_live,
+    run_capsule_live,
+)
 
 mcp = FastMCP("oriel-nkcp")
 
 
 @mcp.tool()
 def oriel_inspect_capture(path: str) -> dict[str, Any]:
-    """Decodifica y valida una captura binaria NKCP v1 (COM2) emitida por Ermine / NEST."""
-    capture_path = Path(path)
-    if not capture_path.is_file():
-        return {
-            "status": "FAIL",
-            "path": str(capture_path),
-            "error": "Archivo de captura no encontrado",
-        }
+    """Decodifica y valida una captura binaria NKCP v1 bajo política ORIEL_POLICY_FILE fail-closed."""
+    return inspect_capture_live(path)
 
-    file_size = capture_path.stat().st_size
-    if file_size > MAX_CAPTURE_BYTES:
-        return {
-            "status": "FAIL",
-            "path": str(capture_path),
-            "bytes": file_size,
-            "error": f"Archivo excede el límite máximo de {MAX_CAPTURE_BYTES} bytes (16 MiB)",
-        }
 
-    raw = capture_path.read_bytes()
-    try:
-        frames = parse_stream(raw)
-    except NkcpProtocolError as exc:
-        return {
-            "status": "FAIL",
-            "path": str(capture_path),
-            "bytes": len(raw),
-            "error": str(exc),
-        }
+@mcp.tool()
+def oriel_inspect_nest(path: str) -> dict[str, Any]:
+    """Inspecciona una cápsula `.nest` v1 (anti-TOCTOU) y devuelve su SHA-256 y manifiesto `.vellum`."""
+    return inspect_nest_live(path)
 
-    return {
-        "status": "OK",
-        "path": str(capture_path),
-        "bytes": len(raw),
-        "frame_count": len(frames),
-        "frames": frames,
-    }
+
+@mcp.tool()
+def oriel_cairn_inspect(img_path: str) -> dict[str, Any]:
+    """Inspecciona un volumen Cairn `.img` en solo lectura bajo `flock(LOCK_SH)` sobre su FD real."""
+    return inspect_cairn_live(img_path)
+
+
+@mcp.tool()
+def oriel_run_capsule(nest_path: str, cairn_path: str | None = None) -> dict[str, Any]:
+    """Ejecuta una cápsula `.nest` bajo grant SHA-256 fail-closed, anti-TOCTOU y captura NKCP efímera."""
+    return run_capsule_live(nest_path, cairn_path=cairn_path)
+
+
+@mcp.tool()
+def oriel_cairn_rollback(img_path: str) -> dict[str, Any]:
+    """Rollback destructivo bloqueado por política en Fase 4B (devuelve `policy_denied`, sin `--force`)."""
+    return rollback_cairn_live(img_path)
 
 
 def main() -> None:
     # Todo log de diagnóstico debe ir a stderr para preservar el transporte stdio JSON-RPC de MCP.
-    print("[oriel-mcp] Iniciando servidor FastMCP 'oriel-nkcp' sobre stdio", file=sys.stderr)
+    print("[oriel-mcp] Iniciando servidor FastMCP 'oriel-nkcp' (Oriel Live) sobre stdio", file=sys.stderr)
     mcp.run(transport="stdio")
 
 
